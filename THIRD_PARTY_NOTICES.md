@@ -31,7 +31,7 @@ not made by, endorsed by, or affiliated with `hashalite`, Matt Sturgeon, or the
 ## Exclusions and Clean-Room Scope
 
 - All `.blood` source files are clean-room implementations written for standalone
-  Marrow and Blood `0.0.22`. No upstream Java, Kotlin, Gradle, or CI code is copied
+  Marrow and Blood `0.0.23`. No upstream Java, Kotlin, Gradle, or CI code is copied
   or executed.
 - Upstream Gradle wrapper scripts (`gradlew`, `gradlew.bat`, Apache-2.0) and
   `gradle-wrapper.jar` are excluded.
