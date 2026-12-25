@@ -7,22 +7,25 @@ namespace freecam
 // `std.Box<LiveState>` inside `marrow.StateLease` so hook stack frames stay
 // small on the 1 MiB Windows JVM render thread.
 //
-// Live host wiring status on `snap-58fc9a0b`:
-//   - `Gpu.set_hand_hidden`: live (`GameRenderer.renderItemInHand` head veto).
-//   - `Gpu.set_block_outline_hidden`: live (`LevelRenderer.submitBlockOutline` head veto).
-//   - `Gpu.set_camera`: emitted each active frame (writes `HF_OUT_FREECAM_*` ->
-//     `RenderFrameSync`; awaiting `GAP-FC-01` for `mc264` `Camera` consumption).
-//   - `TBL_KEYBIND` (5 bindings), `HOOK_INPUT` hotbar combo cancellation,
-//     inline keybind rebinding (`InputWrite`), `Ui.server_address` restrictions,
-//     `Ui.add_client_message` actionbar notices, `PlayerVitals` `disableOnDamage`,
-//     `WorldIdentity` dimension/disconnect cleanup, `WorldRead` block collision,
-//     `SCREEN_EVENT_OPEN_CONFIG`, and `/freecam` Brigadier client command: live.
-//   - Remaining `HostCameraIntent` fields (detached `Camera.alignWithEntity`,
-//     `smartCull`, F5 lock/restore, player body/outline, hand follow/shading,
-//     fullbright, submersion fog, in-block overlay, HUD texture overlay,
-//     movement/look capture, toggle-sneak freeze, `freezePlayer`, client
-//     interaction veto, self-target guard, and pick-from-camera) await
-//     `GAP-FC-01..06` in `MarrowMC/marrow`.
+// Live host wiring (Marrow SDK v0.3.8+, 100% standalone, zero fake player entity):
+//   - `Gpu.set_detached_camera`: sub-tick `(prev, cur)` eye-space interpolation
+//     in `Camera.alignWithEntity`, `CAM_DETACH_LOCK_FIRST_PERSON` (save/lock/restore
+//     `Options.cameraType`), `CAM_DETACH_DISABLE_SMART_CULL`, `CAM_DETACH_SHOW_LOCAL_PLAYER`,
+//     `CAM_DETACH_OUTLINE_LOCAL_PLAYER`, `CAM_DETACH_HAND_FOLLOW_CAMERA` (rotation,
+//     bob, and packed light at camera `BlockPos`), `CAM_DETACH_HIDE_SUBMERSION_FOG`,
+//     `CAM_DETACH_HIDE_IN_BLOCK_OVERLAY`, `CAM_DETACH_PICK_FROM_CAMERA`, and
+//     `CAM_DETACH_SNAP_ROTATION` on enable/tripod transitions.
+//   - `Gpu.set_hand_hidden` & `Gpu.set_block_outline_hidden`.
+//   - `Gpu.set_lightmap_brightness`: `16.0` when `fullBright` is active, `-1.0` to inherit.
+//   - `Ui.set_hud_suppress`: `HUD_SUPPRESS_TEXTURE_OVERLAY` while active.
+//   - `InputWrite.set_player_input_capture`: `INPUT_CAP_{MOVEMENT,KEEP_SNEAK,
+//     FREEZE_SNEAK_TOGGLE,LOOK,FREEZE_LOCAL_PLAYER,BLOCK_INTERACT,BLOCK_SELF_TARGET}`.
+//   - `Input.take_captured_look`: drained on both `on_client_tick` and `on_frame_begin`
+//     for zero-lag, drift-free mouse look while `mc.player` stays untouched.
+//   - `CAMERA_FLAG_PAUSED` (`Minecraft.isPaused()`), `camera_state_respawn_seq`
+//     (same-dimension `ClientPacketListener.handleRespawn`), and
+//     `WorldRead.client_damage_events` + `PlayerVitals.health` (`disableOnDamage`).
+//   - Never spoofs server-side player position or bypasses server-side reach.
 
 /// Parsed client-only `/freecam` command.
 @derive(Copy, Eq)
@@ -95,7 +98,15 @@ pub struct LiveState {
     pub last_world_epoch: u64
     /// Last observed `WorldIdentity.dim_epoch`.
     pub last_dim_epoch: u64
-    /// Cached `ui.mc_pause_screen` host flag.
+    /// `true` once `last_respawn_seq` has been initialized for the current session.
+    pub has_respawn_seq: bool
+    /// Last observed wrapping `u16` `camera_state_respawn_seq` counter.
+    pub last_respawn_seq: u16
+    /// Cursor for `WorldRead.client_damage_events`.
+    pub last_dmg_seq: u64
+    /// Cached `xxh64("minecraft:player", 0)` for filtering `ClientDamageEvent`.
+    pub player_type_hash: u64
+    /// Cached `ui.mc_pause_screen` host flag (used only to reconcile in-world config screen).
     pub pause_screen_open: bool
     /// Cached `ui.high_contrast` host flag.
     pub high_contrast: bool
@@ -107,12 +118,20 @@ pub struct LiveState {
     pub raw_toggle_held: bool
     /// `true` while `key.freecam.tripod.reset` is observed physically held via `on_input`.
     pub raw_reset_held: bool
-    /// Last `active` flag sent to `Gpu.set_camera`.
+    /// `true` while an active `DetachedCameraSpec` is latched on the host.
     pub last_cam_active: bool
+    /// Last `DetachedCameraSpec` accepted by `Gpu.set_detached_camera` (without `SNAP_ROTATION`).
+    pub last_detached_spec: marrow.DetachedCameraSpec
     /// Last flag accepted by `Gpu.set_hand_hidden`.
     pub last_hand_hidden: bool
     /// Last flag accepted by `Gpu.set_block_outline_hidden`.
     pub last_outline_hidden: bool
+    /// Last brightness accepted by `Gpu.set_lightmap_brightness` (`-1.0` = inherit).
+    pub last_lightmap: f32
+    /// Last `INPUT_CAP_*` mask accepted by `InputWrite.set_player_input_capture`.
+    pub last_input_cap: u32
+    /// Last `HUD_SUPPRESS_*` mask accepted by `Ui.set_hud_suppress`.
+    pub last_hud_suppress: u32
 }
 
 /// Constructs a fresh `LiveState` with default configuration.
@@ -132,6 +151,10 @@ pub fn live_state_new() -> LiveState {
         last_dim_key: tripod_dim_key(0u64, 0u64, 0i32),
         last_world_epoch: 0u64,
         last_dim_epoch: 0u64,
+        has_respawn_seq: false,
+        last_respawn_seq: 0u16,
+        last_dmg_seq: 0u64,
+        player_type_hash: prim.id_hash_full("minecraft:player"),
         pause_screen_open: false,
         high_contrast: false,
         pending_tripod_toggle_mask: 0u16,
@@ -139,8 +162,12 @@ pub fn live_state_new() -> LiveState {
         raw_toggle_held: false,
         raw_reset_held: false,
         last_cam_active: false,
+        last_detached_spec: marrow.detached_camera_spec_empty(),
         last_hand_hidden: false,
         last_outline_hidden: false,
+        last_lightmap: marrow.LIGHTMAP_BRIGHTNESS_INHERIT,
+        last_input_cap: 0u32,
+        last_hud_suppress: 0u32,
     }
 }
 
@@ -241,42 +268,160 @@ priv fn sample_camera_input() -> CameraInput needs { marrow.Input } {
     }
 }
 
-/// Emits all currently supported `HostCameraIntent` outputs to `marrow.Gpu`.
-/// Performs zero heap allocations.
+/// Drains `Input.take_captured_look()` and applies it to the free camera when
+/// `allow_apply` is `true`, the camera owns input, and no rotation snap is pending.
+/// Returns `true` when the camera rotation changed. Performs zero heap allocations.
 @budget(max_heap_allocs: 0)
-pub fn apply_host_gpu_outputs(mut st: LiveState, partial_tick: f32) needs { marrow.Gpu } {
+pub fn drain_captured_look(mut st: LiveState, allow_apply: bool) -> bool needs { marrow.Input } {
+    let (dy, dp): (f32, f32) = marrow.Input.take_captured_look()
+    if !std.f32.is_finite(dy) || !std.f32.is_finite(dp) || (dy == 0.0f32 && dp == 0.0f32) {
+        return false
+    }
+    if allow_apply && st.ctrl.controls_camera() && !st.ctrl.snap_rotation_pending {
+        st.ctrl.camera.apply_turn_deg(dy, dp)
+        return true
+    }
+    false
+}
+
+/// Emits `Gpu` outputs (`set_detached_camera`, `set_hand_hidden`, `set_block_outline_hidden`,
+/// and `set_lightmap_brightness`) with deduplication (zero allocations in steady state;
+/// `SimHost`'s `SimCameraCtrl` grows its backing `Vec` once on first activation).
+pub fn apply_host_gpu_outputs(mut st: LiveState) needs { marrow.Gpu } {
     let intent: HostCameraIntent = compute_host_intent(st.ctrl, st.config)
     if intent.active {
-        let (ex, ey, ez, yaw, pitch): (f64, f64, f64, f32, f32) = interpolated_eye_pose(st.ctrl.camera, partial_tick)
-        if std.f64.is_finite(ex) && std.f64.is_finite(ey) && std.f64.is_finite(ez)
-            && std.f32.is_finite(yaw) && std.f32.is_finite(pitch)
-        {
-            // NOTE (GAP-FC-01): writes HF_OUT_FREECAM_* -> RenderFrameSync; mc264 does not
-            // consume it yet. Once GAP-FC-01 lands, also pass prev/cur pose + CAM_OPT_* flags.
-            marrow.Gpu.set_camera(true, ex, ey, ez, yaw, pitch)
-            st.last_cam_active = true
+        let snap_rot: bool = st.ctrl.snap_rotation_pending
+        let spec: marrow.DetachedCameraSpec = build_detached_camera_spec(st.ctrl, intent, snap_rot)
+        if marrow.detached_camera_spec_valid(spec) {
+            if snap_rot || !st.last_cam_active || spec != st.last_detached_spec {
+                if marrow.Gpu.set_detached_camera(spec) {
+                    let stored: marrow.DetachedCameraSpec = spec
+                    stored.flags = stored.flags & (~marrow.CAM_DETACH_SNAP_ROTATION)
+                    st.last_detached_spec = stored
+                    st.last_cam_active = true
+                    st.ctrl.snap_rotation_pending = false
+                }
+            }
         }
     } else if st.last_cam_active {
-        marrow.Gpu.set_camera(false, 0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32)
-        st.last_cam_active = false
+        let empty: marrow.DetachedCameraSpec = marrow.detached_camera_spec_empty()
+        if marrow.Gpu.set_detached_camera(empty) {
+            st.last_detached_spec = empty
+            st.last_cam_active = false
+            st.ctrl.snap_rotation_pending = false
+        }
     }
 
-    if intent.hand_hidden || st.last_hand_hidden {
+    if intent.hand_hidden != st.last_hand_hidden {
         if marrow.Gpu.set_hand_hidden(intent.hand_hidden) {
             st.last_hand_hidden = intent.hand_hidden
         }
     }
-    if intent.block_outline_hidden || st.last_outline_hidden {
+    if intent.block_outline_hidden != st.last_outline_hidden {
         if marrow.Gpu.set_block_outline_hidden(intent.block_outline_hidden) {
             st.last_outline_hidden = intent.block_outline_hidden
         }
     }
-    // Pending core primitives (see PARITY.md):
-    //   - GAP-FC-01: lock_first_person, disable_smart_cull, live Camera.alignWithEntity
-    //   - GAP-FC-02: show_player, outline_player, hand_follow_camera (+ interpolated_hand_bob)
-    //   - GAP-FC-03: full_bright (16.0), hide_submersion_fog, hide_in_block_overlay, hide_texture_overlay
-    //   - GAP-FC-04: capture_movement, keep_sneak, freeze_sneak_toggle, capture_look, freeze_player
-    //   - GAP-FC-05: block_interact, block_self_target, pick_from_camera
+
+    let lm: f32 = build_lightmap_brightness(intent)
+    if lm.to_bits() != st.last_lightmap.to_bits() {
+        if marrow.Gpu.set_lightmap_brightness(lm) {
+            st.last_lightmap = lm
+        }
+    }
+}
+
+/// Emits all `HostCameraIntent` outputs across `Gpu`, `InputWrite`, and `Ui`
+/// with deduplication (zero allocations in steady state).
+pub fn apply_host_outputs(mut st: LiveState) needs { marrow.Gpu, marrow.InputWrite, marrow.Ui } {
+    apply_host_gpu_outputs(mut st)
+    let intent: HostCameraIntent = compute_host_intent(st.ctrl, st.config)
+
+    let cap_mask: u32 = build_input_capture_mask(intent)
+    if cap_mask != st.last_input_cap {
+        if marrow.InputWrite.set_player_input_capture(cap_mask) {
+            st.last_input_cap = cap_mask
+        }
+    }
+
+    let hud_mask: u32 = build_hud_suppress_mask(intent)
+    if hud_mask != st.last_hud_suppress {
+        if marrow.Ui.set_hud_suppress(hud_mask) {
+            st.last_hud_suppress = hud_mask
+        }
+    }
+}
+
+priv fn is_local_player_entity(
+    target: ai.EntityId,
+    target_type_hash: u64,
+    player_type_hash: u64,
+    local_pid: u32,
+    local_uuid: Option<(u64, u64)>,
+) -> bool needs { marrow.WorldRead } {
+    if target == ai.ENTITY_NULL {
+        return false
+    }
+    if local_pid != 0u32 {
+        return target == marrow.player_entity(local_pid)
+    }
+    if target_type_hash != 0u64 && target_type_hash != player_type_hash {
+        return false
+    }
+    if local_uuid is .Some(lu) {
+        if lu.0 != 0u64 || lu.1 != 0u64 {
+            if marrow.WorldRead.entity_uuid(target) is .Some(eu) {
+                if eu.0 == lu.0 && eu.1 == lu.1 {
+                    return true
+                }
+            }
+            if marrow.entity_player_id(target) is .Some(pid) {
+                if marrow.WorldRead.player_uuid(pid) is .Some(pu) {
+                    if pu.0 == lu.0 && pu.1 == lu.1 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn poll_client_damage(mut st: LiveState, game_mode: u8, check_hit: bool) needs { marrow.Core, marrow.WorldRead } {
+    let buf: [marrow.ClientDamageEvent; 16] = [marrow.client_damage_event_empty(); 16]
+    let want_check: bool = check_hit && st.ctrl.is_enabled() && st.config.disable_on_damage && game_mode != marrow.GAME_MODE_CREATIVE
+    let local_pid: u32 = if want_check { marrow.Core.event_context().player_id } else { 0u32 }
+    let local_uuid: Option<(u64, u64)> = if want_check && local_pid == 0u32 {
+        marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID)
+    } else {
+        .None
+    }
+    let pth: u64 = st.player_type_hash
+    let batches: u32 = 0u32
+    while batches < 8u32 {
+        let n: u32 = marrow.WorldRead.client_damage_events(st.last_dmg_seq, mut buf)
+        if n == 0u32 {
+            break
+        }
+        let lim: u64 = if n.to_u64() < 16u64 { n.to_u64() } else { 16u64 }
+        let i: u64 = 0u64
+        while i < lim {
+            let ev: marrow.ClientDamageEvent = buf[i]
+            if ev.seq > st.last_dmg_seq {
+                st.last_dmg_seq = ev.seq
+            }
+            if want_check && ev.kind == marrow.CLIENT_DMG_KIND_DAMAGE_EVENT {
+                if is_local_player_entity(ev.target, ev.target_type_hash, pth, local_pid, local_uuid) {
+                    ctrl_observe_local_damage(mut st.ctrl, st.config, game_mode)
+                }
+            }
+            i += 1u64
+        }
+        if n < 16u32 {
+            break
+        }
+        batches += 1u32
+    }
 }
 
 priv fn drain_notices(mut st: LiveState, server_ip: str) needs { marrow.Ui, marrow.Assets } {
@@ -392,18 +537,6 @@ priv fn do_reset_tripod(mut st: LiveState, snap: PlayerSnapshot, slot: u8) needs
     let _ok: bool = ctrl_reset_tripod_with_pos(mut st.ctrl, st.config, snap.dim_key, slot, init_pos)
 }
 
-/// One-time initialization hook (`.Init`). Loads `config/freecam.bcfg` and initializes state.
-pub fn on_init() needs { marrow.Core, marrow.Save } {
-    let .Some(lease) = claim_state() else { return }
-    defer marrow.state_release<std.Box<LiveState>>(move lease)
-    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
-    let cfg: Config = load_config()
-    apply_config(mut sl[0u64], move cfg)
-    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
-    sl[0u64].high_contrast = read_host_flag("ui.high_contrast")
-    marrow.Core.log(.Info, "Freecam initialized (unofficial Marrow port of v1.6.1).")
-}
-
 priv fn disconnect_state(mut st: LiveState, dim_key: u64) {
     ctrl_on_disconnect(mut st.ctrl, st.config, dim_key)
     st.block_cache.clear()
@@ -412,11 +545,17 @@ priv fn disconnect_state(mut st: LiveState, dim_key: u64) {
     st.pending_tripod_reset_mask = 0u16
     st.raw_toggle_held = false
     st.raw_reset_held = false
+    st.has_respawn_seq = false
+    st.last_dmg_seq = 0u64
 }
 
 priv fn respawn_state(mut st: LiveState, prev_dk: u64) {
     ctrl_on_respawn(mut st.ctrl, st.config, prev_dk)
     st.block_cache.clear()
+    st.pending_tripod_toggle_mask = 0u16
+    st.pending_tripod_reset_mask = 0u16
+    st.raw_toggle_held = false
+    st.raw_reset_held = false
 }
 
 priv fn observe_and_pre_tick(mut st: LiveState, health: f32, game_mode: u8, is_dead: bool, dim_key: u64, server_ip: str) {
@@ -434,13 +573,26 @@ priv fn step_state_camera(mut st: LiveState, dim: i32, inp: CameraInput) needs {
     )
 }
 
-/// One-time shutdown hook (`.Shutdown`). Clears all GPU overrides, tripods, and UI state.
-pub fn on_shutdown() needs { marrow.Core, marrow.Gpu } {
+/// One-time initialization hook (`.Init`). Loads `config/freecam.bcfg` and initializes state.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let cfg: Config = load_config()
+    apply_config(mut sl[0u64], move cfg)
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+    sl[0u64].high_contrast = read_host_flag("ui.high_contrast")
+    marrow.Core.log(.Info, "Freecam initialized (unofficial Marrow port of v1.6.1).")
+}
+
+/// One-time shutdown hook (`.Shutdown`). Clears all camera, lightmap, input-capture,
+/// HUD-suppression, tripod, and UI state.
+pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.InputWrite, marrow.Ui } {
     if try_claim_state() is .Some(lease) {
         let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
         let dk: u64 = sl[0u64].last_dim_key
         disconnect_state(mut sl[0u64], dk)
-        apply_host_gpu_outputs(mut sl[0u64], 1.0f32)
+        apply_host_outputs(mut sl[0u64])
         marrow.state_release<std.Box<LiveState>>(move lease)
     }
     marrow.state_drop<std.Box<LiveState>>()
@@ -618,7 +770,7 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
 }
 
 /// Fixed-rate 20 Hz client tick hook (`.ClientTick`).
-pub fn on_client_tick() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Assets, marrow.Save } {
+pub fn on_client_tick() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input, marrow.InputWrite, marrow.WorldRead, marrow.Assets, marrow.Save } {
     let .Some(lease) = claim_state() else { return }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
@@ -637,7 +789,8 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input
             let dk: u64 = sl[0u64].last_dim_key
             disconnect_state(mut sl[0u64], dk)
             sl[0u64].in_world = false
-            apply_host_gpu_outputs(mut sl[0u64], 1.0f32)
+            let _dl: bool = drain_captured_look(mut sl[0u64], false)
+            apply_host_outputs(mut sl[0u64])
         } else {
             reconcile_config_screen(mut sl[0u64])
         }
@@ -647,6 +800,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input
     let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
     let wid: marrow.WorldIdentity = marrow.WorldRead.world_identity()
     let dim_key: u64 = tripod_dim_key(wid.dim_type_hash, wid.dim_key_hash, dim)
+    let rseq: u16 = marrow.camera_state_respawn_seq(cam_state)
     let world_swapped: bool = sl[0u64].in_world
         && wid.world_epoch != 0u64
         && sl[0u64].last_world_epoch != 0u64
@@ -654,6 +808,9 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input
     let dim_swapped: bool = sl[0u64].in_world
         && (dim != sl[0u64].last_dim
             || (wid.dim_epoch != 0u64 && sl[0u64].last_dim_epoch != 0u64 && wid.dim_epoch != sl[0u64].last_dim_epoch))
+    let respawned: bool = sl[0u64].in_world
+        && sl[0u64].has_respawn_seq
+        && rseq != sl[0u64].last_respawn_seq
 
     if !sl[0u64].in_world || world_swapped {
         if world_swapped {
@@ -667,17 +824,27 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input
         sl[0u64].last_dim_key = dim_key
         sl[0u64].last_world_epoch = wid.world_epoch
         sl[0u64].last_dim_epoch = wid.dim_epoch
-    } else if dim_swapped {
+        sl[0u64].last_respawn_seq = rseq
+        sl[0u64].has_respawn_seq = true
+        // Advance damage cursor past any pre-join events without triggering disable.
+        poll_client_damage(mut sl[0u64], vitals.game_mode, false)
+    } else if dim_swapped || respawned {
         let prev_dk: u64 = sl[0u64].last_dim_key
         respawn_state(mut sl[0u64], prev_dk)
         sl[0u64].last_dim = dim
         sl[0u64].last_dim_key = dim_key
         sl[0u64].last_dim_epoch = wid.dim_epoch
         sl[0u64].last_world_epoch = wid.world_epoch
+        sl[0u64].last_respawn_seq = rseq
+        sl[0u64].has_respawn_seq = true
+        poll_client_damage(mut sl[0u64], vitals.game_mode, false)
     } else {
         if wid.world_epoch != 0u64 { sl[0u64].last_world_epoch = wid.world_epoch }
         if wid.dim_epoch != 0u64 { sl[0u64].last_dim_epoch = wid.dim_epoch }
         sl[0u64].last_dim_key = dim_key
+        sl[0u64].last_respawn_seq = rseq
+        sl[0u64].has_respawn_seq = true
+        poll_client_damage(mut sl[0u64], vitals.game_mode, true)
     }
 
     reconcile_config_screen(mut sl[0u64])
@@ -687,11 +854,12 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input
     observe_and_pre_tick(mut sl[0u64], vitals.health, vitals.game_mode, is_dead, dim_key, server_ip)
 
     let screen_open: bool = marrow.Ui.gui_screen_open() || sl[0u64].screen.open
-    // NOTE (GAP-VIS-01): once `Minecraft.isPaused()` is published, replace this
-    // `pause_screen_open && server_ip.is_empty()` check with the exact host pause flag.
-    let paused: bool = server_ip.is_empty() && sl[0u64].pause_screen_open
+    let paused: bool = (cam_state.flags & marrow.CAMERA_FLAG_PAUSED) != 0u8
 
-    // Step free camera physics when active and not paused.
+    // Drain intercepted mouse-look deltas before stepping physics so movement uses the latest yaw.
+    let _looked: bool = drain_captured_look(mut sl[0u64], !screen_open && !paused)
+
+    // Step free camera physics when active and not paused (`Minecraft.isPaused()`).
     if sl[0u64].ctrl.is_enabled() && !paused {
         let inp: CameraInput = if sl[0u64].ctrl.controls_camera() && !screen_open {
             sample_camera_input()
@@ -777,21 +945,28 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input
     }
 
     drain_notices(mut sl[0u64], server_ip)
-    apply_host_gpu_outputs(mut sl[0u64], 1.0f32)
+    apply_host_outputs(mut sl[0u64])
 }
 
-/// Per-frame render-start hook (`.FrameBegin`). Publishes interpolated camera
-/// pose, hand visibility, and block-outline suppression with zero heap allocations.
+/// Per-frame render-start hook (`.FrameBegin`). Drains any captured mouse-look
+/// delta flushed before the frame and keeps `Gpu` detached-camera overrides
+/// synchronized with zero heap allocations.
 @budget(max_heap_allocs: 0)
-pub fn on_frame_begin() needs { marrow.Core, marrow.Gpu } {
+pub fn on_frame_begin() needs { marrow.Core, marrow.Gpu, marrow.Input } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
-    if !sl[0u64].ctrl.is_enabled() && !sl[0u64].last_cam_active && !sl[0u64].last_hand_hidden && !sl[0u64].last_outline_hidden {
+    if !sl[0u64].ctrl.is_enabled()
+        && !sl[0u64].last_cam_active
+        && !sl[0u64].last_hand_hidden
+        && !sl[0u64].last_outline_hidden
+        && sl[0u64].last_lightmap < 0.0f32
+    {
         return
     }
-    let pose: marrow.CameraPose = marrow.Gpu.camera_pose()
-    apply_host_gpu_outputs(mut sl[0u64], pose.partial_tick)
+    let allow_look: bool = !sl[0u64].screen.open
+    let _looked: bool = drain_captured_look(mut sl[0u64], allow_look)
+    apply_host_gpu_outputs(mut sl[0u64])
 }
 
 /// 2D post-GUI UI hook (`.Hud2d`). Renders `Freecam Options` when open.
@@ -836,7 +1011,8 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input, mar
             }
             apply_config(mut sl[0u64], move saved)
             close_config_screen(mut sl[0u64])
-            apply_host_gpu_outputs(mut sl[0u64], 1.0f32)
+            let _dl: bool = drain_captured_look(mut sl[0u64], false)
+            apply_host_outputs(mut sl[0u64])
         },
         .CancelAndClose => {
             close_config_screen(mut sl[0u64])
@@ -845,7 +1021,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input, mar
 }
 
 /// Client-only `/freecam` command hook (`.ClientCommand`). Never forwarded to the server.
-pub fn on_client_command() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Assets, marrow.Save } {
+pub fn on_client_command() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input, marrow.InputWrite, marrow.WorldRead, marrow.Assets, marrow.Save } {
     let cmd: ClientCommand = parse_client_command(marrow.Core.command_text())
     if cmd is .Ignore {
         return
@@ -876,9 +1052,11 @@ pub fn on_client_command() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.In
                 let dk: u64 = tripod_dim_key(wid.dim_type_hash, wid.dim_key_hash, dim)
                 if sample_player_snapshot(vitals, cam_state, dim, dk) is .Some(snap) {
                     let sip: str = read_server_address()
+                    poll_client_damage(mut sl[0u64], vitals.game_mode, false)
                     do_toggle_freecam(mut sl[0u64], snap, sip)
+                    let _dl: bool = drain_captured_look(mut sl[0u64], false)
                     drain_notices(mut sl[0u64], sip)
-                    apply_host_gpu_outputs(mut sl[0u64], 1.0f32)
+                    apply_host_outputs(mut sl[0u64])
                 }
             }
         },
@@ -893,6 +1071,7 @@ pub fn on_client_command() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.In
             let vs: str = format_speed_2dp(sl[0u64].config.vertical_speed)
             let ia: bool = sl[0u64].config.ignore_all
             let sh: bool = sl[0u64].config.show_hand
+            let fb: bool = sl[0u64].config.full_bright
             let persp: str = perspective_name(sl[0u64].config.perspective)
             let (ex, ey, ez, yaw, pitch): (f64, f64, f64, f32, f32) = interpolated_eye_pose(sl[0u64].ctrl.camera, 1.0f32)
             let sx: str = format_f64_2dp(ex)
@@ -900,21 +1079,21 @@ pub fn on_client_command() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.In
             let sz: str = format_f64_2dp(ez)
             let syaw: str = format_f64_2dp(yaw.to_f64())
             let spit: str = format_f64_2dp(pitch.to_f64())
-            let msg: str = "[Freecam] enabled=${en} tripod=${tr} saved=${saved_tr} playerCtrl=${pc} outline=${ol} mode=${fm} spd=${hs}/${vs} ignoreAll=${ia} showHand=${sh} persp=${persp} eye=(${sx},${sy},${sz}) rot=(${syaw},${spit})"
+            let msg: str = "[Freecam] enabled=${en} tripod=${tr} saved=${saved_tr} playerCtrl=${pc} outline=${ol} mode=${fm} spd=${hs}/${vs} ignoreAll=${ia} showHand=${sh} fullBright=${fb} persp=${persp} eye=(${sx},${sy},${sz}) rot=(${syaw},${spit})"
             let _m: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_SYSTEM)
             marrow.Core.log(.Info, msg)
         },
         .Reload => {
             let cfg: Config = load_config()
             apply_config(mut sl[0u64], move cfg)
-            apply_host_gpu_outputs(mut sl[0u64], 1.0f32)
+            apply_host_outputs(mut sl[0u64])
             let _m: bool = marrow.Ui.add_client_message("[Freecam] Reloaded config/freecam.bcfg.", marrow.CLIENT_MSG_SYSTEM)
         },
         .Reset => {
             let cfg: Config = Config.defaults()
             save_config(cfg)
             apply_config(mut sl[0u64], move cfg)
-            apply_host_gpu_outputs(mut sl[0u64], 1.0f32)
+            apply_host_outputs(mut sl[0u64])
             let _m: bool = marrow.Ui.add_client_message("[Freecam] Reset config to defaults.", marrow.CLIENT_MSG_SYSTEM)
         },
         .Help => {
