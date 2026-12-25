@@ -1316,7 +1316,7 @@
     {
       "type": "state_eq",
       "field": "client.camera_detached",
-      "value": true
+      "value": false
     },
     {
       "type": "state_eq",
@@ -1466,6 +1466,11 @@
       "value": 66.2,
       "timeout_ms": 5000,
       "poll_ms": 50
+    },
+    {
+      "type": "state_eq",
+      "field": "client.camera_detached",
+      "value": true
     },
     {
       "method": "POST",
