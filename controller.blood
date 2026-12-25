@@ -4,11 +4,9 @@ namespace freecam
 // `LivingEntityMixin.onSetHealth`, `ClientPacketListenerMixin.onPlayerRespawn`,
 // and `MinecraftMixin.onDisconnect`.
 //
-// Produces a complete, immutable `HostCameraIntent` on every tick/frame. Fields
-// supported on `snap-58fc9a0b` (`active`/pose via `Gpu.set_camera`, `hand_hidden`,
-// `block_outline_hidden`) are emitted live in `lib.blood`; the remaining fields
-// are fully computed and unit-tested here, ready to plug straight into
-// `GAP-FC-01..05` once Marrow core merges them.
+// Produces a complete, immutable `HostCameraIntent` on every tick/frame and
+// converts it into Marrow's live `DetachedCameraSpec`, `INPUT_CAP_*` mask,
+// lightmap brightness override, and `HUD_SUPPRESS_*` mask (all zero-alloc).
 
 /// Actionbar notification emitted by `FreecamController` transitions.
 @derive(Copy, Eq)
@@ -61,39 +59,39 @@ pub struct HostCameraIntent {
     pub hand_hidden: bool
     /// Suppress vanilla block selection outline (live via `Gpu.set_block_outline_hidden`).
     pub block_outline_hidden: bool
-    /// Render the local player body at its real position (`GAP-FC-02`).
+    /// Render the local player body at its real position.
     pub show_player: bool
-    /// Apply team-colored glowing outline to the local player (`GAP-FC-02`).
+    /// Apply team-colored glowing outline to the local player.
     pub outline_player: bool
-    /// Rotate/bob/shade the first-person hand from the detached camera (`GAP-FC-02`).
+    /// Rotate/bob/shade the first-person hand from the detached camera.
     pub hand_follow_camera: bool
-    /// Override `LightmapRenderState.brightness` to `16.0` (`GAP-FC-03`).
+    /// Override `LightmapRenderState.brightness` to `16.0`.
     pub full_bright: bool
-    /// Force `Camera.getFogType()` to `FogType.NONE` (`GAP-FC-03`).
+    /// Force `Camera.getFogType()` to `FogType.NONE`.
     pub hide_submersion_fog: bool
-    /// Suppress `LevelExtractor.getViewBlockingState` in-wall overlay (`GAP-FC-03`).
+    /// Suppress `LevelExtractor.getViewBlockingState` in-wall overlay.
     pub hide_in_block_overlay: bool
-    /// Suppress `Hud.extractTextureOverlay` equipped-item overlays (`GAP-FC-03`).
+    /// Suppress `Hud.extractTextureOverlay` equipped-item overlays.
     pub hide_texture_overlay: bool
-    /// Force and lock `Options.cameraType = FIRST_PERSON`, restoring `remembered_f5` on exit (`GAP-FC-01`).
+    /// Force and lock `Options.cameraType = FIRST_PERSON`, restoring `remembered_f5` on exit.
     pub lock_first_person: bool
-    /// Disable `Minecraft.smartCull` while active (`GAP-FC-01`).
+    /// Disable `Minecraft.smartCull` while active.
     pub disable_smart_cull: bool
-    /// Redirect player movement input to a dummy `ClientInput` (`GAP-FC-04`).
+    /// Redirect player movement input to a dummy `ClientInput`.
     pub capture_movement: bool
-    /// Preserve the player's `shift` state captured when entering camera control (`GAP-FC-04`).
+    /// Preserve the player's `shift` state captured when entering camera control.
     pub keep_sneak: bool
-    /// Freeze `Options.keyShift` logical toggle-sneak state while controlling camera (`GAP-FC-04`).
+    /// Freeze `Options.keyShift` logical toggle-sneak state while controlling camera.
     pub freeze_sneak_toggle: bool
-    /// Redirect `MouseHandler.turnPlayer` to the detached camera (`GAP-FC-04`).
+    /// Redirect `MouseHandler.turnPlayer` to the detached camera.
     pub capture_look: bool
-    /// Freeze local player client-side motion (`utility.freezePlayer`, `GAP-FC-04`).
+    /// Freeze local player client-side motion (`utility.freezePlayer`).
     pub freeze_player: bool
-    /// Block `startAttack`, `continueAttack`, `pickBlockOrEntity`, `useItemOn`, and `interact` (`GAP-FC-05`).
+    /// Block `startAttack`, `continueAttack`, `pickBlockOrEntity`, `useItemOn`, and `interact`.
     pub block_interact: bool
-    /// Prevent interacting with or attacking `mc.player` (`GAP-FC-05`).
+    /// Prevent interacting with or attacking `mc.player`.
     pub block_self_target: bool
-    /// Raycast `Minecraft.pick` from the detached camera rather than `mc.player` (`GAP-FC-05`).
+    /// Raycast `Minecraft.pick` from the detached camera rather than `mc.player`.
     pub pick_from_camera: bool
 }
 
@@ -154,6 +152,9 @@ pub struct FreecamController {
     pub last_health: f32
     /// Last observed `PLAYER_FLAG_DEAD` bit (for same-dimension death respawn detection).
     pub was_dead: bool
+    /// `true` when the next `Gpu.set_detached_camera` call must set `CAM_DETACH_SNAP_ROTATION`
+    /// (on enable, tripod open/switch, or active tripod reset).
+    pub snap_rotation_pending: bool
     /// Queued actionbar notices produced since the last drain.
     pub notices: Vec<NoticeKind>
 }
@@ -178,6 +179,7 @@ pub fn FreecamController.new() -> FreecamController {
         has_last_health: false,
         last_health: 0.0f32,
         was_dead: false,
+        snap_rotation_pending: false,
         notices: Vec.new<NoticeKind>(),
     }
 }
@@ -233,6 +235,85 @@ pub fn compute_host_intent(c: FreecamController, cfg: Config) -> HostCameraInten
     }
 }
 
+/// Builds the `marrow.DetachedCameraSpec` for `Gpu.set_detached_camera` from `c` and `intent`.
+/// Uses eye-space previous and current tick coordinates for smooth host-side interpolation.
+@budget(max_heap_allocs: 0)
+pub fn build_detached_camera_spec(
+    c: FreecamController,
+    intent: HostCameraIntent,
+    snap_rotation: bool,
+) -> marrow.DetachedCameraSpec {
+    if !intent.active {
+        return marrow.detached_camera_spec_empty()
+    }
+    let flags: u32 = marrow.CAM_DETACH_ACTIVE
+    if intent.lock_first_person { flags = flags | marrow.CAM_DETACH_LOCK_FIRST_PERSON }
+    if intent.disable_smart_cull { flags = flags | marrow.CAM_DETACH_DISABLE_SMART_CULL }
+    if intent.show_player { flags = flags | marrow.CAM_DETACH_SHOW_LOCAL_PLAYER }
+    if intent.outline_player { flags = flags | marrow.CAM_DETACH_OUTLINE_LOCAL_PLAYER }
+    if intent.hand_follow_camera { flags = flags | marrow.CAM_DETACH_HAND_FOLLOW_CAMERA }
+    if intent.hide_submersion_fog { flags = flags | marrow.CAM_DETACH_HIDE_SUBMERSION_FOG }
+    if intent.hide_in_block_overlay { flags = flags | marrow.CAM_DETACH_HIDE_IN_BLOCK_OVERLAY }
+    if intent.pick_from_camera { flags = flags | marrow.CAM_DETACH_PICK_FROM_CAMERA }
+    if snap_rotation { flags = flags | marrow.CAM_DETACH_SNAP_ROTATION }
+    let cam: FreeCameraState = c.camera
+    marrow.DetachedCameraSpec {
+        flags,
+        prev_x: cam.prev_x,
+        prev_y: cam.prev_y + SWIMMING_EYE_HEIGHT,
+        prev_z: cam.prev_z,
+        x: cam.pos.x,
+        y: cam.pos.y + SWIMMING_EYE_HEIGHT,
+        z: cam.pos.z,
+        yaw: cam.pos.yaw,
+        pitch: clamp_pitch(cam.pos.pitch),
+        x_bob_o: cam.x_bob_o,
+        y_bob_o: cam.y_bob_o,
+        x_bob: cam.x_bob,
+        y_bob: cam.y_bob,
+    }
+}
+
+/// Builds the `marrow.INPUT_CAP_*` bitmask for `InputWrite.set_player_input_capture`.
+/// When `capture_movement` is set, `INPUT_CAP_KEEP_SNEAK` is also set so the host
+/// snapshots the player's live `keyPresses.shift()` on the exact transition tick.
+@budget(max_heap_allocs: 0)
+pub fn build_input_capture_mask(intent: HostCameraIntent) -> u32 {
+    if !intent.active {
+        return 0u32
+    }
+    let mask: u32 = 0u32
+    if intent.capture_movement {
+        mask = mask | marrow.INPUT_CAP_MOVEMENT | marrow.INPUT_CAP_KEEP_SNEAK
+    }
+    if intent.freeze_sneak_toggle { mask = mask | marrow.INPUT_CAP_FREEZE_SNEAK_TOGGLE }
+    if intent.capture_look { mask = mask | marrow.INPUT_CAP_LOOK }
+    if intent.freeze_player { mask = mask | marrow.INPUT_CAP_FREEZE_LOCAL_PLAYER }
+    if intent.block_interact { mask = mask | marrow.INPUT_CAP_BLOCK_INTERACT }
+    if intent.block_self_target { mask = mask | marrow.INPUT_CAP_BLOCK_SELF_TARGET }
+    mask
+}
+
+/// Returns the `Gpu.set_lightmap_brightness` target (`16.0` for fullbright, `-1.0` to inherit).
+@budget(max_heap_allocs: 0)
+pub fn build_lightmap_brightness(intent: HostCameraIntent) -> f32 {
+    if intent.active && intent.full_bright {
+        marrow.LIGHTMAP_BRIGHTNESS_MAX
+    } else {
+        marrow.LIGHTMAP_BRIGHTNESS_INHERIT
+    }
+}
+
+/// Returns the `Ui.set_hud_suppress` mask (`HUD_SUPPRESS_TEXTURE_OVERLAY` while active).
+@budget(max_heap_allocs: 0)
+pub fn build_hud_suppress_mask(intent: HostCameraIntent) -> u32 {
+    if intent.active && intent.hide_texture_overlay {
+        marrow.HUD_SUPPRESS_TEXTURE_OVERLAY
+    } else {
+        0u32
+    }
+}
+
 priv fn push_notice(mut c: FreecamController, n: NoticeKind) {
     if c.notices.len() < 16u64 {
         c.notices.push(n)
@@ -252,6 +333,7 @@ priv fn ctrl_on_disable(mut c: FreecamController) {
     c.player_control_enabled = false
     c.outline_enabled = false
     c.saved_player_sneak = false
+    c.snap_rotation_pending = false
     c.camera = FreeCameraState.new()
 }
 
@@ -308,6 +390,7 @@ pub fn ctrl_toggle_with_pos(
     ctrl_on_enable(mut c, cfg, snap)
     c.camera = FreeCameraState.new()
     c.camera.apply_position(initial_pos)
+    c.snap_rotation_pending = true
     c.freecam_enabled = true
     if cfg.notify_freecam {
         push_notice(mut c, .Enabled)
@@ -378,6 +461,7 @@ pub fn ctrl_toggle_tripod_with_pos(
     }
     c.camera = FreeCameraState.new()
     c.camera.apply_position(target)
+    c.snap_rotation_pending = true
     c.active_tripod = slot
     c.tripod_enabled = true
     if cfg.notify_tripod {
@@ -400,6 +484,7 @@ pub fn ctrl_reset_tripod_with_pos(
     }
     if c.tripod_enabled && c.active_tripod == slot {
         c.camera.apply_position(player_initial_pos)
+        c.snap_rotation_pending = true
     } else {
         c.tripods.clear_slot(dim_key, slot)
     }
@@ -451,6 +536,15 @@ pub fn ctrl_observe_vitals(mut c: FreecamController, cfg: Config, health: f32, g
         c.disable_next_tick = true
     }
     c.was_dead = is_dead
+}
+
+/// Observes a server-confirmed client damage event targeting the local player
+/// (catches same-tick damage-plus-heal and absorption-only hits alongside `ctrl_observe_vitals`).
+@budget(max_heap_allocs: 0)
+pub fn ctrl_observe_local_damage(mut c: FreecamController, cfg: Config, game_mode: u8) {
+    if c.is_enabled() && cfg.disable_on_damage && game_mode != marrow.GAME_MODE_CREATIVE {
+        c.disable_next_tick = true
+    }
 }
 
 /// Runs upstream `Freecam.preTick`: disables if `disable_next_tick` was set or

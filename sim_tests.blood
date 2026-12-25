@@ -407,3 +407,170 @@ test "sim_world_collision_stone_glass_door_and_custom_regex" {
         assert cam.pos.z >= -0.7f64 - 1.0e-5f64 && cam.pos.z <= -0.6f64 + 1.0e-5f64
     }
 }
+
+test "sim_detached_camera_all_six_core_gaps_and_pillar_j" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+    seed_sim_keybinds(sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_vitals(20.0f32, marrow.GAME_MODE_SURVIVAL, marrow.PLAYER_FLAG_ON_GROUND)))
+    marrow.sim_set_player_eye_height(sim, marrow.LOCAL_PLAYER_ID, .Some(1.62f32))
+    let wid: marrow.WorldIdentity = marrow.world_identity_empty()
+    wid.world_epoch = 1u64
+    wid.dim_epoch = 1u64
+    wid.dim_type_hash = 0x3333u64
+    marrow.sim_set_world_identity(sim, wid)
+
+    // Pre-join damage event must NOT disable Freecam after enabling.
+    let local_pid: u32 = 42u32
+    let pre_dmg: marrow.ClientDamageEvent = marrow.client_damage_event_empty()
+    pre_dmg.kind = marrow.CLIENT_DMG_KIND_DAMAGE_EVENT
+    pre_dmg.target = marrow.player_entity(local_pid)
+    pre_dmg.target_type_hash = prim.id_hash_full("minecraft:player")
+    let _seq0: u64 = marrow.sim_push_client_damage_event(sim, pre_dmg)
+    let ectx: marrow.EventContext = marrow.event_context_empty()
+    ectx.player_id = local_pid
+    marrow.sim_set_event_context(sim, ectx)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_client_tick()
+    }
+
+    // 1. Enable Freecam with defaults -> verify DetachedCameraSpec, INPUT_CAP_*, lightmap, HUD_SUPPRESS_*.
+    assert send_cmd(sim, "/freecam toggle")
+    let (d1, lm1, cap1, hs1): (marrow.DetachedCameraSpec, f32, u32, u32) =
+        std.sync.Shared.with_mutex<marrow.SimState, (marrow.DetachedCameraSpec, f32, u32, u32)>(sim, |mut s: marrow.SimState| {
+            (s.detached_camera, s.lightmap_brightness, s.player_input_capture, s.hud_suppress_mask)
+        })
+    let want_flags_1: u32 = marrow.CAM_DETACH_ACTIVE
+        | marrow.CAM_DETACH_LOCK_FIRST_PERSON
+        | marrow.CAM_DETACH_DISABLE_SMART_CULL
+        | marrow.CAM_DETACH_SHOW_LOCAL_PLAYER
+        | marrow.CAM_DETACH_HIDE_SUBMERSION_FOG
+        | marrow.CAM_DETACH_HIDE_IN_BLOCK_OVERLAY
+        | marrow.CAM_DETACH_PICK_FROM_CAMERA
+        | marrow.CAM_DETACH_SNAP_ROTATION
+    assert d1.flags == want_flags_1
+    assert near_f64(d1.prev_y, 65.62f64, 1.0e-4f64) && near_f64(d1.y, 65.62f64, 1.0e-4f64)
+    assert lm1 < 0.0f32
+    let want_cap_1: u32 = marrow.INPUT_CAP_MOVEMENT
+        | marrow.INPUT_CAP_KEEP_SNEAK
+        | marrow.INPUT_CAP_FREEZE_SNEAK_TOGGLE
+        | marrow.INPUT_CAP_LOOK
+        | marrow.INPUT_CAP_BLOCK_INTERACT
+        | marrow.INPUT_CAP_BLOCK_SELF_TARGET
+    assert cap1 == want_cap_1
+    assert hs1 == marrow.HUD_SUPPRESS_TEXTURE_OVERLAY
+
+    // 2. Captured mouse look drained in on_frame_begin (no SNAP_ROTATION on normal turn) + pitch clamped.
+    marrow.sim_push_captured_look(sim, 90.0f32, -120.0f32)
+    provide { marrow.SimHost(sim) } { on_frame_begin() }
+    let d2: marrow.DetachedCameraSpec = std.sync.Shared.with_mutex<marrow.SimState, marrow.DetachedCameraSpec>(sim, |mut s: marrow.SimState| {
+        s.detached_camera
+    })
+    assert near_f32(d2.yaw, 90.0f32, 1.0e-4f32)
+    assert near_f32(d2.pitch, -90.0f32, 1.0e-4f32)
+    assert (d2.flags & marrow.CAM_DETACH_SNAP_ROTATION) == 0u32
+
+    // 3. CAMERA_FLAG_PAUSED freezes camera physics and discards look; unpausing advances (prev -> cur).
+    marrow.sim_set_paused(sim, true)
+    marrow.sim_set_raw_action(sim, marrow.ACTION_FORWARD, true)
+    provide { marrow.SimHost(sim) } { on_client_tick() }
+    let d_paused: marrow.DetachedCameraSpec = std.sync.Shared.with_mutex<marrow.SimState, marrow.DetachedCameraSpec>(sim, |mut s: marrow.SimState| {
+        s.detached_camera
+    })
+    assert near_f64(d_paused.x, 0.5f64, 1.0e-5f64) && near_f64(d_paused.z, 0.5f64, 1.0e-5f64)
+
+    marrow.sim_set_paused(sim, false)
+    provide { marrow.SimHost(sim) } { on_client_tick() }
+    marrow.sim_set_raw_action(sim, marrow.ACTION_FORWARD, false)
+    let d_moved: marrow.DetachedCameraSpec = std.sync.Shared.with_mutex<marrow.SimState, marrow.DetachedCameraSpec>(sim, |mut s: marrow.SimState| {
+        s.detached_camera
+    })
+    // yaw = 90 -> forward is -X by 1.0 block.
+    assert near_f64(d_moved.prev_x, 0.5f64, 1.0e-5f64)
+    assert near_f64(d_moved.x, -0.5f64, 1.0e-5f64)
+
+    // 4. Fullbright, showHand (hand_follow_camera), showSubmersion, freezePlayer, allowInteract=PLAYER, outline toggle, playerControl.
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set(CFG_FULL_BRIGHT, "true")
+        marrow.Save.cfg_set(CFG_SHOW_HAND, "true")
+        marrow.Save.cfg_set(CFG_SHOW_SUBMERSION, "true")
+        marrow.Save.cfg_set(CFG_SHOW_PLAYER, "false")
+        marrow.Save.cfg_set(CFG_FREEZE_PLAYER, "true")
+        marrow.Save.cfg_set(CFG_ALLOW_INTERACT, "true")
+        marrow.Save.cfg_set(CFG_INTERACTION_MODE, "PLAYER")
+        on_config_reload()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_tap_keybind(mut s, keybind_def_hash(KB_IDX_OUTLINE_TOGGLE))
+    })
+    provide { marrow.SimHost(sim) } { on_client_tick() }
+    let (d4, lm4, cap4, hh4, oh4): (marrow.DetachedCameraSpec, f32, u32, bool, bool) =
+        std.sync.Shared.with_mutex<marrow.SimState, (marrow.DetachedCameraSpec, f32, u32, bool, bool)>(sim, |mut s: marrow.SimState| {
+            (s.detached_camera, s.lightmap_brightness, s.player_input_capture, s.hand_hidden, s.block_outline_hidden)
+        })
+    assert near_f32(lm4, marrow.LIGHTMAP_BRIGHTNESS_MAX, 1.0e-5f32)
+    assert !hh4 && !oh4
+    assert (d4.flags & marrow.CAM_DETACH_HAND_FOLLOW_CAMERA) != 0u32
+    assert (d4.flags & marrow.CAM_DETACH_OUTLINE_LOCAL_PLAYER) != 0u32
+    assert (d4.flags & marrow.CAM_DETACH_SHOW_LOCAL_PLAYER) == 0u32
+    assert (d4.flags & marrow.CAM_DETACH_HIDE_SUBMERSION_FOG) == 0u32
+    assert (d4.flags & marrow.CAM_DETACH_PICK_FROM_CAMERA) == 0u32
+    assert (cap4 & marrow.INPUT_CAP_FREEZE_LOCAL_PLAYER) != 0u32
+    assert (cap4 & marrow.INPUT_CAP_BLOCK_INTERACT) == 0u32
+    assert (cap4 & marrow.INPUT_CAP_BLOCK_SELF_TARGET) != 0u32
+
+    // Switch to Control Player: releases movement/look/freeze/sneak-toggle capture, keeps self-target guard & camera parked.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_tap_keybind(mut s, keybind_def_hash(KB_IDX_CONTROL_PLAYER))
+    })
+    provide { marrow.SimHost(sim) } { on_client_tick() }
+    let cap_pc: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| {
+        s.player_input_capture
+    })
+    assert cap_pc == marrow.INPUT_CAP_BLOCK_SELF_TARGET
+
+    // 5. ClientDamageEvent on another entity does NOT disable; on local player (even with unchanged health!) DOES disable.
+    let other_dmg: marrow.ClientDamageEvent = marrow.client_damage_event_empty()
+    other_dmg.kind = marrow.CLIENT_DMG_KIND_DAMAGE_EVENT
+    other_dmg.target = marrow.player_entity(99u32)
+    other_dmg.target_type_hash = prim.id_hash_full("minecraft:zombie")
+    let _seq1: u64 = marrow.sim_push_client_damage_event(sim, other_dmg)
+    provide { marrow.SimHost(sim) } { on_client_tick() }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| { s.camera_active })
+
+    let self_dmg: marrow.ClientDamageEvent = marrow.client_damage_event_empty()
+    self_dmg.kind = marrow.CLIENT_DMG_KIND_DAMAGE_EVENT
+    self_dmg.target = marrow.player_entity(local_pid)
+    self_dmg.target_type_hash = prim.id_hash_full("minecraft:player")
+    let _seq2: u64 = marrow.sim_push_client_damage_event(sim, self_dmg)
+    provide { marrow.SimHost(sim) } { on_client_tick() }
+    let (act5, lm5, cap5, hs5): (bool, f32, u32, u32) =
+        std.sync.Shared.with_mutex<marrow.SimState, (bool, f32, u32, u32)>(sim, |mut s: marrow.SimState| {
+            (s.camera_active, s.lightmap_brightness, s.player_input_capture, s.hud_suppress_mask)
+        })
+    assert !act5 && lm5 < 0.0f32 && cap5 == 0u32 && hs5 == 0u32
+
+    // 6. Same-dimension respawn (wrapping u16 camera_state_respawn_seq) disables Freecam cleanly.
+    assert send_cmd(sim, "/freecam toggle")
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| { s.camera_active })
+    marrow.sim_bump_camera_respawn_seq(sim)
+    provide { marrow.SimHost(sim) } { on_client_tick() }
+    let (act6, cap6, hs6): (bool, u32, u32) =
+        std.sync.Shared.with_mutex<marrow.SimState, (bool, u32, u32)>(sim, |mut s: marrow.SimState| {
+            (s.camera_active, s.player_input_capture, s.hud_suppress_mask)
+        })
+    assert !act6 && cap6 == 0u32 && hs6 == 0u32
+
+    // 7. Shutdown while active clears every single override (camera, lightmap, input cap, HUD suppress).
+    assert send_cmd(sim, "/freecam toggle")
+    provide { marrow.SimHost(sim) } { on_shutdown() }
+    let (act7, lm7, cap7, hs7): (bool, f32, u32, u32) =
+        std.sync.Shared.with_mutex<marrow.SimState, (bool, f32, u32, u32)>(sim, |mut s: marrow.SimState| {
+            (s.camera_active, s.lightmap_brightness, s.player_input_capture, s.hud_suppress_mask)
+        })
+    assert !act7 && lm7 < 0.0f32 && cap7 == 0u32 && hs7 == 0u32
+}
