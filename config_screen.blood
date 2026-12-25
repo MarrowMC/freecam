@@ -1,0 +1,1298 @@
+namespace freecam
+
+// Native Minecraft-styled `Freecam Options` configuration screen built with
+// `kit_vanilla`, matching upstream `ModConfigScreenFactory` (v1.6.1):
+//   0. Key Bindings (5 inline rebindable `ModBindings` entries + `R` reset)
+//   1. Movement Options (Flight Mode, Horizontal Speed, Vertical Speed)
+//   2. Collision Options (Ignore Transparent, Ignore Openable, Custom Ignore List,
+//      conditional Ignore IDs & Ignore Regular Expressions lists with live regex
+//      validation, Ignore All Collision, Always Check Initial Collision)
+//   3. Visual Options (Initial Perspective, Show Player, Outline Player,
+//      Show Hand, Full Brightness, Show Submersion Fog)
+//   4. Utility Options (Disable on Damage, Freeze Player, Allow Interaction,
+//      Interaction Mode)
+//   5. Multiplayer Options (Restriction mode, conditional Whitelist / Blacklist)
+//   6. Notification Options (Freecam Notifications, Tripod Notifications)
+//
+// Follows `DESIGN_BIBLE.md`: integer pixel grid, 0 px corners, tactile 9-slice
+// beveled panel, single recessed inset well with flat borderless rows and chunky
+// pixel scrollbar, collapsible category headers, multi-line rich-text hover
+// tooltips, per-row `R` reset, two-step `Escape`, backdrop click capture, and
+// HUD exclusion region. All keybind and config edits are staged in a draft and
+// committed only on `Done`.
+
+/// Local `MarrowScreen` identifier for `Freecam Options` (`"FC"`).
+pub const CONFIG_SCREEN_ID: u16 = 0x4643u16
+/// Maximum ticks to retry opening `MarrowScreen` after `/freecam config`.
+pub const CONFIG_OPEN_MAX_WAIT_TICKS: u8 = 10u8
+/// Number of collapsible sub-categories in `Freecam Options`.
+pub const CONFIG_CATEGORY_COUNT: u64 = 7u64
+
+/// Category index: `Key Bindings`.
+pub const CAT_CONTROLS: u64 = 0u64
+/// Category index: `Movement Options`.
+pub const CAT_MOVEMENT: u64 = 1u64
+/// Category index: `Collision Options`.
+pub const CAT_COLLISION: u64 = 2u64
+/// Category index: `Visual Options`.
+pub const CAT_VISUAL: u64 = 3u64
+/// Category index: `Utility Options`.
+pub const CAT_UTILITY: u64 = 4u64
+/// Category index: `Multiplayer Options`.
+pub const CAT_SERVERS: u64 = 5u64
+/// Category index: `Notification Options`.
+pub const CAT_NOTIFICATION: u64 = 6u64
+
+/// Sentinel indicating no keybind row is actively capturing input.
+pub const CAPTURE_NONE: u8 = 255u8
+
+priv const CFG_BACKDROP_RGBA: u32 = 0x0000_0099u32
+priv const CFG_INVALID_BORDER_RGBA: u32 = 0xF174_71FFu32
+priv const CFG_ERROR_TEXT_RGBA: u32 = 0xF174_71FFu32
+priv const CFG_MUTED_TEXT_RGBA: u32 = 0x8080_7CFFu32
+priv const CFG_CAT_TEXT_RGBA: u32 = 0xF2F2_EFFFu32
+priv const CFG_CAT_BG_RGBA: u32 = 0xFFFF_FF12u32
+priv const CFG_CAT_HOVER_RGBA: u32 = 0xFFFF_FF22u32
+priv const CFG_CAT_LINE_RGBA: u32 = 0xFFFF_FF1Cu32
+priv const CFG_GUIDE_RGBA: u32 = 0xFFFF_FF1Cu32
+priv const CFG_ROW_ALT_RGBA: u32 = 0xFFFF_FF07u32
+priv const CFG_ROW_HOVER_RGBA: u32 = 0xFFFF_FF16u32
+priv const CFG_SUB_LINE_RGBA: u32 = 0xFFFF_FF18u32
+
+priv const CFG_PANEL_MAX_W: f32 = 420.0f32
+priv const CFG_PANEL_MAX_H: f32 = 304.0f32
+priv const CFG_PAD: f32 = 8.0f32
+priv const CFG_HEADER_H: f32 = 20.0f32
+priv const CFG_FOOTER_H: f32 = 28.0f32
+priv const CFG_CAT_H: f32 = 20.0f32
+priv const CFG_ROW_H: f32 = 20.0f32
+priv const CFG_SUB_HDR_H: f32 = 16.0f32
+priv const CFG_ADD_ROW_H: f32 = 22.0f32
+priv const CFG_ERR_ROW_H: f32 = 13.0f32
+priv const CFG_LIST_ROW_H: f32 = 18.0f32
+priv const CFG_CTRL_H: f32 = 16.0f32
+priv const CFG_TOGGLE_W: f32 = 48.0f32
+priv const CFG_CYCLE_W: f32 = 116.0f32
+priv const CFG_SLIDER_W: f32 = 116.0f32
+priv const CFG_KEY_W: f32 = 116.0f32
+priv const CFG_RESET_W: f32 = 16.0f32
+priv const CFG_SCROLLBAR_W: f32 = 8.0f32
+priv const CFG_INDENT: f32 = 10.0f32
+
+/// Validation mode for editable string lists.
+priv const LIST_KIND_BLOCK_ID: u8 = 0u8
+priv const LIST_KIND_REGEX: u8 = 1u8
+priv const LIST_KIND_SERVER: u8 = 2u8
+
+/// Staged keybind edit for one of Freecam's 5 bindings.
+pub struct DraftKeybind {
+    /// Host catalog `id_hash` (`xxh64(name_key, 0)`).
+    pub catalog_hash: u64
+    /// Original target when the config screen opened.
+    pub initial: KeyTarget
+    /// Current staged target.
+    pub current: KeyTarget
+    /// Default target from the host catalog.
+    pub default_target: KeyTarget
+    /// Display label for `current`.
+    pub label: str
+    /// Display label for `default_target`.
+    pub default_label: str
+    /// `true` when the binding exists in the host catalog.
+    pub present: bool
+    /// `true` when modified in this session and marked as reset to default.
+    pub reset_requested: bool
+}
+
+/// Session-only state for `Freecam Options` (never persisted to disk).
+pub struct ConfigScreenState {
+    /// `true` while the config screen is open.
+    pub open: bool
+    /// `true` when opened over a vanilla menu (e.g. via Mod Menu `OPEN_CONFIG`).
+    pub opened_over_menu: bool
+    /// `true` while waiting for a closing screen before calling `open_local_screen`.
+    pub pending_open: bool
+    /// Remaining ticks before discarding a stale `pending_open`.
+    pub pending_ticks: u8
+    /// `true` once the host reflected `MarrowScreen` as open.
+    pub host_seen_open: bool
+    /// Grace ticks while waiting for `open_local_screen` to reflect in `gui_screen_open`.
+    pub open_grace_ticks: u8
+    /// Expanded state for each of the 7 collapsible sub-categories.
+    pub expanded: [bool; 7]
+    /// Editable draft copy of `Config` (committed only on `Done`).
+    pub draft: Config
+    /// Editable draft copies of Freecam's 5 key bindings (committed only on `Done`).
+    pub draft_keys: Vec<DraftKeybind>
+    /// Index `0..5` of the keybind currently capturing a key/mouse press, or `CAPTURE_NONE`.
+    pub capturing_kb: u8
+    /// Vertical scroll offset inside the recessed list well.
+    pub scroll_y: f32
+    /// `true` when any `text_edit` held focus on the last rendered frame.
+    pub any_input_focused: bool
+    /// `true` when `Escape` was already consumed on this press (blur or unbind).
+    pub escape_consumed: bool
+    /// Add-box buffer for `collision.whitelist.ids`.
+    pub add_id_text: str
+    /// Add-box buffer for `collision.whitelist.patterns`.
+    pub add_pattern_text: str
+    /// Add-box buffer for `servers.whitelist`.
+    pub add_srv_wl_text: str
+    /// Add-box buffer for `servers.blacklist`.
+    pub add_srv_bl_text: str
+    /// Localized `"Not Bound"` label cached on open.
+    pub not_bound_label: str
+}
+
+priv fn default_expanded() -> [bool; 7] {
+    // Expand `Movement Options` on open so all 7 categories and primary controls fit cleanly at 720p.
+    [false, true, false, false, false, false, false]
+}
+
+priv fn build_draft_keys(cache: KeybindCatalogCache) -> Vec<DraftKeybind> {
+    let out: Vec<DraftKeybind> = Vec.with_capacity<DraftKeybind>(FREECAM_KEYBIND_COUNT)
+    let i: u64 = 0u64
+    while i < FREECAM_KEYBIND_COUNT && i < cache.own.len() {
+        let b: BoundKeyInfo = clone_bound_key(cache.own[i])
+        out.push(DraftKeybind {
+            catalog_hash: b.catalog_hash,
+            initial: b.current,
+            current: b.current,
+            default_target: b.default_target,
+            label: b.key_label,
+            default_label: b.default_label,
+            present: b.present,
+            reset_requested: false,
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Returns a closed `ConfigScreenState` initialized to defaults.
+pub fn ConfigScreenState.new() -> ConfigScreenState {
+    let empty_cache: KeybindCatalogCache = KeybindCatalogCache.new()
+    ConfigScreenState {
+        open: false,
+        opened_over_menu: false,
+        pending_open: false,
+        pending_ticks: 0u8,
+        host_seen_open: false,
+        open_grace_ticks: 0u8,
+        expanded: default_expanded(),
+        draft: Config.defaults(),
+        draft_keys: build_draft_keys(empty_cache),
+        capturing_kb: CAPTURE_NONE,
+        scroll_y: 0.0f32,
+        any_input_focused: false,
+        escape_consumed: false,
+        add_id_text: "",
+        add_pattern_text: "",
+        add_srv_wl_text: "",
+        add_srv_bl_text: "",
+        not_bound_label: "Not Bound",
+    }
+}
+
+/// Opens the config screen with a fresh draft copied from `cfg` and `kb_cache`.
+pub fn ConfigScreenState.begin_open(
+    mut sc: ConfigScreenState,
+    cfg: Config,
+    kb_cache: KeybindCatalogCache,
+    over_menu: bool,
+    not_bound_label: str,
+) {
+    sc.open = true
+    sc.opened_over_menu = over_menu
+    sc.pending_open = false
+    sc.pending_ticks = 0u8
+    sc.host_seen_open = false
+    sc.open_grace_ticks = 8u8
+    sc.expanded = default_expanded()
+    sc.draft = sanitize_config(cfg)
+    sc.draft_keys = build_draft_keys(kb_cache)
+    sc.capturing_kb = CAPTURE_NONE
+    sc.scroll_y = 0.0f32
+    sc.any_input_focused = false
+    sc.escape_consumed = false
+    sc.add_id_text = ""
+    sc.add_pattern_text = ""
+    sc.add_srv_wl_text = ""
+    sc.add_srv_bl_text = ""
+    sc.not_bound_label = not_bound_label.clone()
+}
+
+/// Clears all session-only config screen state (prevents ghost screens on reload/disconnect).
+pub fn ConfigScreenState.reset(mut sc: ConfigScreenState) {
+    sc.open = false
+    sc.opened_over_menu = false
+    sc.pending_open = false
+    sc.pending_ticks = 0u8
+    sc.host_seen_open = false
+    sc.open_grace_ticks = 0u8
+    sc.expanded = default_expanded()
+    sc.draft = Config.defaults()
+    sc.capturing_kb = CAPTURE_NONE
+    sc.scroll_y = 0.0f32
+    sc.any_input_focused = false
+    sc.escape_consumed = false
+    sc.add_id_text = ""
+    sc.add_pattern_text = ""
+    sc.add_srv_wl_text = ""
+    sc.add_srv_bl_text = ""
+}
+
+/// Returns `true` when any staged keybind differs from its default binding.
+@budget(max_heap_allocs: 0)
+pub fn draft_keys_any_non_default(sc: ConfigScreenState) -> bool {
+    let i: u64 = 0u64
+    while i < sc.draft_keys.len() {
+        if sc.draft_keys[i].current != sc.draft_keys[i].default_target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Applies a captured key or mouse-button target to the active `capturing_kb` slot.
+/// Returns `true` when a capture was completed.
+pub fn config_screen_apply_capture(mut sc: ConfigScreenState, target: KeyTarget, label: str) -> bool {
+    if sc.capturing_kb == CAPTURE_NONE {
+        return false
+    }
+    let idx: u64 = sc.capturing_kb.to_u64()
+    sc.capturing_kb = CAPTURE_NONE
+    if idx >= sc.draft_keys.len() {
+        return false
+    }
+    if !marrow.keybind_target_valid(target.key_type, target.key_code, target.mod_mask) {
+        return false
+    }
+    sc.draft_keys[idx].current = target
+    sc.draft_keys[idx].label = label.clone()
+    sc.draft_keys[idx].reset_requested = target == sc.draft_keys[idx].default_target
+    true
+}
+
+/// Commits any modified `draft_keys` to the host via `marrow.InputWrite` and saves `options.txt`.
+pub fn commit_draft_keybinds(sc: ConfigScreenState) -> u32 needs { marrow.InputWrite, marrow.Core } {
+    let changed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < sc.draft_keys.len() {
+        let dk_hash: u64 = sc.draft_keys[i].catalog_hash
+        let init_t: KeyTarget = sc.draft_keys[i].initial
+        let cur_t: KeyTarget = sc.draft_keys[i].current
+        let def_t: KeyTarget = sc.draft_keys[i].default_target
+        let present: bool = sc.draft_keys[i].present
+        let do_reset: bool = sc.draft_keys[i].reset_requested
+        if present && cur_t != init_t {
+            let ok: bool = if do_reset && cur_t == def_t {
+                marrow.InputWrite.keybind_reset(dk_hash)
+            } else if marrow.keybind_target_valid(cur_t.key_type, cur_t.key_code, cur_t.mod_mask) {
+                marrow.InputWrite.keybind_set(dk_hash, cur_t.key_type, cur_t.key_code, cur_t.mod_mask)
+            } else {
+                false
+            }
+            if ok {
+                changed += 1u32
+            } else {
+                marrow.Core.log(.Warn, "Freecam: host rejected keybind update.")
+            }
+        }
+        i += 1u64
+    }
+    if changed > 0u32 {
+        let _saved: bool = marrow.InputWrite.keybind_save()
+    }
+    changed
+}
+
+/// Outcome returned by `render_config_screen` for one frame.
+@derive(Copy, Eq)
+pub enum ConfigScreenAction {
+    /// Keep the screen open with the current draft.
+    None
+    /// Save `draft` and modified `draft_keys`, apply, and close.
+    SaveAndClose
+    /// Discard `draft` and `draft_keys`, and close.
+    CancelAndClose
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snap_i(v: f32) -> f32 {
+    std.f32.floor(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn point_in_rect(px: f32, py: f32, r: marrow.Rect) -> bool {
+    px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn row_visible(ry: f32, rh: f32, clip_r: marrow.Rect) -> bool {
+    ry + rh >= clip_r.y && ry <= clip_r.y + clip_r.h
+}
+
+priv fn draw_solid_rect(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(
+        r,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT,
+            rgba0: rgba,
+            rgba1: 0u32,
+            radius_px: 0u8,
+            border_half_px: 0u8,
+            uv: (0u16, 0u16, 0u16, 0u16),
+            aux: (0u8, 0u8, 0u8, 0u8),
+            flags: 0u8,
+        },
+    )
+}
+
+priv fn draw_border_1px(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(
+        r,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT,
+            rgba0: rgba,
+            rgba1: 0u32,
+            radius_px: 0u8,
+            border_half_px: 2u8,
+            uv: (0u16, 0u16, 0u16, 0u16),
+            aux: (0u8, 0u8, 0u8, 0u8),
+            flags: marrow.SURF_FLAG_BORDER_ONLY,
+        },
+    )
+}
+
+priv fn draw_clipped_label(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    text: str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    h: f32,
+    enabled: bool,
+) needs { marrow.Ui } {
+    if max_w <= 4.0f32 { return }
+    marrow.Ui.push_clip(marrow.rect(x, y, max_w, h))
+    let ly: f32 = snap_i(y + (h - 9.0f32) * 0.5f32)
+    if enabled {
+        kit_vanilla.mc_label_sdk(th, id, text, x, ly)
+    } else {
+        kit_vanilla.mc_label_styled_sdk(id, text, x, ly, 1.0f32, CFG_MUTED_TEXT_RGBA, true)
+    }
+    marrow.Ui.pop_clip()
+}
+
+priv fn remove_str_at(mut xs: Vec<str>, idx: u64) {
+    if idx >= xs.len() { return }
+    let next: Vec<str> = Vec.with_capacity<str>(xs.len() - 1u64)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i != idx {
+            next.push(xs[i].clone())
+        }
+        i += 1u64
+    }
+    xs = move next
+}
+
+priv fn vec_has_str(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_valid_block_id_input(raw: str) -> bool {
+    let t: str = raw.trim()
+    if t.is_empty() || t.len() > MAX_ENTRY_BYTES { return false }
+    let colons: u32 = 0u32
+    let i: u64 = 0u64
+    while i < t.len() {
+        let c: u8 = t.byte(i)
+        if c == ':' {
+            if i == 0u64 || i + 1u64 == t.len() { return false }
+            colons += 1u32
+            if colons > 1u32 { return false }
+        } else {
+            let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                || c == '_' || c == '-' || c == '.' || (colons == 1u32 && c == '/')
+            if !ok { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_valid_server_input(raw: str) -> bool {
+    let t: str = raw.trim()
+    if t.is_empty() || t.len() > MAX_ENTRY_BYTES { return false }
+    let i: u64 = 0u64
+    while i < t.len() {
+        let c: u8 = t.byte(i)
+        if c <= 0x20u8 || c == 0x7Fu8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn str_list_height(count: u64, has_error: bool) -> f32 {
+    let rows: u64 = if count == 0u64 { 1u64 } else { count }
+    let err_h: f32 = if has_error { CFG_ERR_ROW_H } else { 0.0f32 }
+    CFG_SUB_HDR_H + CFG_ADD_ROW_H + err_h + rows.to_f32() * CFG_LIST_ROW_H
+}
+
+priv fn pattern_input_error(raw: str) -> Option<RegexError> {
+    if raw.is_empty() { return .None }
+    regex_validate(raw)
+}
+
+/// Computes the exact scrollable content height for `sc`.
+pub fn config_content_height(sc: ConfigScreenState) -> f32 {
+    let h: f32 = 8.0f32 + CONFIG_CATEGORY_COUNT.to_f32() * CFG_CAT_H
+    if sc.expanded[CAT_CONTROLS] {
+        h += FREECAM_KEYBIND_COUNT.to_f32() * CFG_ROW_H
+    }
+    if sc.expanded[CAT_MOVEMENT] {
+        h += 3.0f32 * CFG_ROW_H
+    }
+    if sc.expanded[CAT_COLLISION] {
+        h += 5.0f32 * CFG_ROW_H
+        if sc.draft.ignore_custom {
+            h += str_list_height(sc.draft.whitelist_ids.len(), false)
+            let pat_err: bool = pattern_input_error(sc.add_pattern_text).is_some()
+            h += str_list_height(sc.draft.whitelist_patterns.len(), pat_err)
+        }
+    }
+    if sc.expanded[CAT_VISUAL] {
+        h += 6.0f32 * CFG_ROW_H
+    }
+    if sc.expanded[CAT_UTILITY] {
+        h += 4.0f32 * CFG_ROW_H
+    }
+    if sc.expanded[CAT_SERVERS] {
+        h += CFG_ROW_H
+        if sc.draft.server_mode == .Whitelist {
+            h += str_list_height(sc.draft.server_whitelist.len(), false)
+        } else if sc.draft.server_mode == .Blacklist {
+            h += str_list_height(sc.draft.server_blacklist.len(), false)
+        }
+    }
+    if sc.expanded[CAT_NOTIFICATION] {
+        h += 2.0f32 * CFG_ROW_H
+    }
+    h
+}
+
+priv fn render_cat_header(
+    id: str,
+    label: str,
+    expanded: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    clip_r: marrow.Rect,
+    mx: f32,
+    my: f32,
+    in_list: bool,
+    interactive: bool,
+) -> (bool, bool) needs { marrow.Ui } {
+    if !row_visible(y, CFG_CAT_H, clip_r) {
+        return (expanded, false)
+    }
+    let r: marrow.Rect = marrow.rect(x, y, w, CFG_CAT_H)
+    let hov: bool = in_list && point_in_rect(mx, my, r)
+    draw_solid_rect(r, if hov && interactive { CFG_CAT_HOVER_RGBA } else { CFG_CAT_BG_RGBA })
+    draw_solid_rect(marrow.rect(x, y + CFG_CAT_H - 1.0f32, w, 1.0f32), CFG_CAT_LINE_RGBA)
+    let marker: str = if expanded { "v" } else { ">" }
+    let ly: f32 = snap_i(y + (CFG_CAT_H - 9.0f32) * 0.5f32)
+    kit_vanilla.mc_label_styled_sdk("", marker, x + 5.0f32, ly, 1.0f32, CFG_CAT_TEXT_RGBA, true)
+    marrow.Ui.push_clip(marrow.rect(x + 15.0f32, y, w - 20.0f32, CFG_CAT_H))
+    kit_vanilla.mc_label_styled_sdk("${id}.lbl", label, x + 15.0f32, ly, 1.0f32, CFG_CAT_TEXT_RGBA, true)
+    marrow.Ui.pop_clip()
+    let next: bool = expanded
+    if interactive {
+        let inter: marrow.Interaction = marrow.Ui.sense(id, marrow.UiRole.Button, label, r)
+        if inter.clicked && hov {
+            next = !expanded
+        }
+    }
+    (next, hov)
+}
+
+priv fn draw_child_bg(row_r: marrow.Rect, base_x: f32, alt: bool, hov: bool) needs { marrow.Ui } {
+    if hov {
+        draw_solid_rect(row_r, CFG_ROW_HOVER_RGBA)
+    } else if alt {
+        draw_solid_rect(row_r, CFG_ROW_ALT_RGBA)
+    }
+    draw_solid_rect(marrow.rect(base_x + 5.0f32, row_r.y, 1.0f32, row_r.h), CFG_GUIDE_RGBA)
+}
+
+priv fn render_toggle_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    val: bool,
+    def_val: bool,
+    enabled: bool,
+    base_x: f32,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32,
+    my: f32,
+    in_list: bool,
+) -> (bool, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) {
+        return (val, false)
+    }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    draw_child_bg(row_r, base_x, alt, hov && enabled)
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let rst_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+    let btn_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - CFG_TOGGLE_W), cy, CFG_TOGGLE_W, CFG_CTRL_H)
+    let lbl_w: f32 = btn_r.x - row_r.x - 8.0f32
+    draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, lbl_w, row_r.h, enabled)
+
+    let next: bool = val
+    let state_lbl: str = if val { "ON" } else { "OFF" }
+    if kit_vanilla.mc_button_sdk(th, "${id}.btn", state_lbl, enabled, btn_r) {
+        next = !val
+    }
+    if kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", enabled && next != def_val, rst_r) {
+        next = def_val
+    }
+    (next, hov && mx < btn_r.x)
+}
+
+priv fn render_cycle_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    val_label: str,
+    is_modified: bool,
+    enabled: bool,
+    base_x: f32,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32,
+    my: f32,
+    in_list: bool,
+) -> (bool, bool, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) {
+        return (false, false, false)
+    }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    draw_child_bg(row_r, base_x, alt, hov && enabled)
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let rst_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+    let cw: f32 = if row_r.w > 260.0f32 { CFG_CYCLE_W } else { snap_i(row_r.w * 0.36f32) }
+    let btn_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - cw), cy, cw, CFG_CTRL_H)
+    let lbl_w: f32 = btn_r.x - row_r.x - 8.0f32
+    draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, lbl_w, row_r.h, enabled)
+
+    let clicked: bool = kit_vanilla.mc_button_sdk(th, "${id}.btn", val_label, enabled, btn_r)
+    let reset: bool = kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", enabled && is_modified, rst_r)
+    (clicked, reset, hov && mx < btn_r.x)
+}
+
+priv fn render_speed_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    val_template: str,
+    val: f64,
+    enabled: bool,
+    base_x: f32,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32,
+    my: f32,
+    in_list: bool,
+) -> (f64, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) {
+        return (val, false)
+    }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    draw_child_bg(row_r, base_x, alt, hov && enabled)
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let rst_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+    let sw: f32 = if row_r.w > 260.0f32 { CFG_SLIDER_W } else { snap_i(row_r.w * 0.38f32) }
+    let sl_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - sw), cy, sw, CFG_CTRL_H)
+    let lbl_w: f32 = sl_r.x - row_r.x - 8.0f32
+    draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, lbl_w, row_r.h, enabled)
+
+    let cur_i: i32 = speed_to_slider(val)
+    let val_text: str = format_speed_label(val_template, val)
+    let next_i: i32 = if enabled {
+        let raw: f32 = kit_vanilla.mc_slider_sdk(
+            th, "${id}.sl", val_text,
+            cur_i.to_f32(), MIN_SPEED_SLIDER.to_f32(), MAX_SPEED_SLIDER.to_f32(), 1.0f32, sl_r,
+        )
+        clamp_i32(std.f32.floor(raw + 0.5f32).to_i32(), MIN_SPEED_SLIDER, MAX_SPEED_SLIDER)
+    } else {
+        let _d: bool = kit_vanilla.mc_button_sdk(th, "${id}.sl_dis", val_text, false, sl_r)
+        cur_i
+    }
+    if kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", enabled && next_i != DEFAULT_SPEED_SLIDER, rst_r) {
+        next_i = DEFAULT_SPEED_SLIDER
+    }
+    (speed_from_slider(next_i), hov && mx < sl_r.x)
+}
+
+priv fn render_str_list(
+    th: kit_vanilla.VanillaTheme,
+    prefix: str,
+    title: str,
+    placeholder: str,
+    kind: u8,
+    enabled: bool,
+    mut entries: Vec<str>,
+    mut add_text: str,
+    base_x: f32,
+    x: f32,
+    y_in: f32,
+    w: f32,
+    clip_r: marrow.Rect,
+    mx: f32,
+    my: f32,
+    in_list: bool,
+) -> (f32, bool, bool) needs { marrow.Ui, marrow.Assets } {
+    let y: f32 = y_in
+    let hdr_r: marrow.Rect = marrow.rect(x, y, w, CFG_SUB_HDR_H)
+    let hdr_hov: bool = in_list && point_in_rect(mx, my, hdr_r)
+    if row_visible(y, CFG_SUB_HDR_H, clip_r) {
+        draw_solid_rect(marrow.rect(base_x + 5.0f32, y, 1.0f32, CFG_SUB_HDR_H), CFG_GUIDE_RGBA)
+        draw_solid_rect(marrow.rect(x + 4.0f32, y + 1.0f32, w - 8.0f32, 1.0f32), CFG_SUB_LINE_RGBA)
+        let ly: f32 = snap_i(y + 4.0f32)
+        let col: u32 = if enabled { th.tokens.text_primary } else { CFG_MUTED_TEXT_RGBA }
+        kit_vanilla.mc_label_styled_sdk("${prefix}.hdr", title, x + 6.0f32, ly, 1.0f32, col, true)
+    }
+    y += CFG_SUB_HDR_H
+
+    let focused: bool = false
+    let regex_err: Option<RegexError> = if kind == LIST_KIND_REGEX { pattern_input_error(add_text) } else { .None }
+    if row_visible(y, CFG_ADD_ROW_H, clip_r) {
+        draw_solid_rect(marrow.rect(base_x + 5.0f32, y, 1.0f32, CFG_ADD_ROW_H), CFG_GUIDE_RGBA)
+        let btn_w: f32 = 38.0f32
+        let cy: f32 = snap_i(y + 3.0f32)
+        let box_r: marrow.Rect = marrow.rect(x + 6.0f32, cy, w - btn_w - 12.0f32, CFG_CTRL_H)
+        let btn_r: marrow.Rect = marrow.rect(snap_i(x + w - btn_w - 2.0f32), cy, btn_w, CFG_CTRL_H)
+        let opts: u8 = if enabled { 0u8 } else { marrow.EDIT_FLAG_READ_ONLY }
+        let res: marrow.InputResult = marrow.Ui.text_edit("${prefix}.in", add_text, placeholder, 192u32, box_r, opts)
+        if enabled && res.changed {
+            add_text = res.value.clone()
+            regex_err = if kind == LIST_KIND_REGEX { pattern_input_error(add_text) } else { .None }
+        }
+        focused = enabled && res.focused
+        let candidate: str = if kind == LIST_KIND_REGEX { add_text.clone() } else { add_text.trim() }
+        let valid: bool = if kind == LIST_KIND_BLOCK_ID {
+            is_valid_block_id_input(candidate)
+        } else if kind == LIST_KIND_REGEX {
+            !candidate.is_empty() && regex_err.is_none()
+        } else {
+            is_valid_server_input(candidate)
+        }
+        if !candidate.is_empty() && !valid {
+            draw_border_1px(box_r, CFG_INVALID_BORDER_RGBA)
+        }
+        let can_add: bool = enabled && valid && entries.len() < MAX_LIST_ENTRIES
+        let add_clicked: bool = kit_vanilla.mc_button_sdk(th, "${prefix}.add", "Add", can_add, btn_r)
+        if can_add && (add_clicked || res.submitted) {
+            if !vec_has_str(entries.view_of(), candidate) {
+                entries.push(move candidate)
+            }
+            add_text = ""
+            regex_err = .None
+        }
+    }
+    y += CFG_ADD_ROW_H
+
+    if regex_err is .Some(err) {
+        if row_visible(y, CFG_ERR_ROW_H, clip_r) {
+            draw_solid_rect(marrow.rect(base_x + 5.0f32, y, 1.0f32, CFG_ERR_ROW_H), CFG_GUIDE_RGBA)
+            let tmpl: str = localize_or("freecam.msg.invalidRegex", "Invalid regex: %s")
+            let msg: str = format_one_arg(tmpl, regex_error_message(err))
+            marrow.Ui.push_clip(marrow.rect(x + 8.0f32, y, w - 12.0f32, CFG_ERR_ROW_H))
+            kit_vanilla.mc_label_styled_sdk("${prefix}.err", msg, x + 8.0f32, snap_i(y + 1.0f32), 1.0f32, CFG_ERROR_TEXT_RGBA, true)
+            marrow.Ui.pop_clip()
+        }
+        y += CFG_ERR_ROW_H
+    }
+
+    if entries.is_empty() {
+        if row_visible(y, CFG_LIST_ROW_H, clip_r) {
+            draw_solid_rect(marrow.rect(base_x + 5.0f32, y, 1.0f32, CFG_LIST_ROW_H), CFG_GUIDE_RGBA)
+            kit_vanilla.mc_label_styled_sdk("${prefix}.empty", "(none)", x + 10.0f32, snap_i(y + 4.0f32), 1.0f32, CFG_MUTED_TEXT_RGBA, true)
+        }
+        y += CFG_LIST_ROW_H
+        return (y, focused, hdr_hov)
+    }
+
+    let rm_idx: u64 = entries.len()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if row_visible(y, CFG_LIST_ROW_H, clip_r) {
+            let rr: marrow.Rect = marrow.rect(x, y, w, CFG_LIST_ROW_H)
+            let hov: bool = in_list && point_in_rect(mx, my, rr)
+            draw_child_bg(rr, base_x, (i % 2u64) == 1u64, hov && enabled)
+            let del_r: marrow.Rect = marrow.rect(snap_i(x + w - CFG_RESET_W - 2.0f32), snap_i(y + 2.0f32), CFG_RESET_W, 14.0f32)
+            draw_clipped_label(th, "${prefix}.item.${i}", entries[i], x + 10.0f32, y, del_r.x - x - 14.0f32, CFG_LIST_ROW_H, enabled)
+            if kit_vanilla.mc_button_sdk(th, "${prefix}.del.${i}", "x", enabled, del_r) {
+                rm_idx = i
+            }
+        }
+        y += CFG_LIST_ROW_H
+        i += 1u64
+    }
+    if rm_idx < entries.len() {
+        remove_str_at(mut entries, rm_idx)
+    }
+    (y, focused, hdr_hov)
+}
+
+priv fn join_two_lines(a: str, b: str) -> str {
+    "${a}\n${b}"
+}
+
+priv fn flight_mode_label(m: FlightMode) -> str needs { marrow.Assets } {
+    match m {
+        .Default => localize_or("freecam.config.movement.flightMode.DEFAULT", "Default"),
+        .Creative => localize_or("freecam.config.movement.flightMode.CREATIVE", "Creative"),
+    }
+}
+
+priv fn perspective_label(p: Perspective) -> str needs { marrow.Assets } {
+    match p {
+        .FirstPerson => localize_or("freecam.config.visual.perspective.FIRST_PERSON", "First Person"),
+        .ThirdPerson => localize_or("freecam.config.visual.perspective.THIRD_PERSON", "Third Person"),
+        .ThirdPersonMirror => localize_or("freecam.config.visual.perspective.THIRD_PERSON_MIRROR", "Mirror"),
+        .Inside => localize_or("freecam.config.visual.perspective.INSIDE", "Inside"),
+    }
+}
+
+priv fn interaction_mode_label(m: InteractionMode) -> str needs { marrow.Assets } {
+    match m {
+        .Camera => localize_or("freecam.config.utility.interact.mode.CAMERA", "Camera"),
+        .Player => localize_or("freecam.config.utility.interact.mode.PLAYER", "Player"),
+    }
+}
+
+priv fn server_mode_label(m: ServerRestriction) -> str needs { marrow.Assets } {
+    match m {
+        .None => localize_or("freecam.config.servers.mode.NONE", "No restriction"),
+        .Whitelist => localize_or("freecam.config.servers.mode.WHITELIST", "Whitelist"),
+        .Blacklist => localize_or("freecam.config.servers.mode.BLACKLIST", "Blacklist"),
+    }
+}
+
+/// Renders one frame of the native `Freecam Options` configuration screen.
+pub fn render_config_screen(mut sc: ConfigScreenState, high_contrast: bool) -> ConfigScreenAction needs { marrow.Ui, marrow.Input, marrow.Assets } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    if !std.f32.is_finite(vw) || !std.f32.is_finite(vh) || vw < 160.0f32 || vh < 120.0f32 {
+        return .None
+    }
+
+    let th: kit_vanilla.VanillaTheme = if high_contrast {
+        kit_vanilla.VanillaTheme.high_contrast()
+    } else {
+        kit_vanilla.VanillaTheme.dark()
+    }
+    marrow.Ui.push_layer(marrow.UiLayer.Popover)
+
+    let full_r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, vw, vh)
+    draw_solid_rect(full_r, CFG_BACKDROP_RGBA)
+    let _bg: marrow.Interaction = marrow.Ui.sense("fc.cfg.backdrop", marrow.UiRole.Panel, "", full_r)
+    marrow.Ui.capture_mouse()
+
+    let panel_w: f32 = snap_i(math.clamp_f32(vw - 24.0f32, 260.0f32, CFG_PANEL_MAX_W))
+    let panel_h: f32 = snap_i(math.clamp_f32(vh - 24.0f32, 160.0f32, CFG_PANEL_MAX_H))
+    let panel_x: f32 = snap_i((vw - panel_w) * 0.5f32)
+    let panel_y: f32 = snap_i((vh - panel_h) * 0.5f32)
+    let panel_r: marrow.Rect = marrow.rect(panel_x, panel_y, panel_w, panel_h)
+
+    marrow.Ui.r#region("fc.cfg.panel_region", panel_r, true)
+
+    let title: str = localize_or("freecam.config.gui.title", "Freecam Options")
+    kit_vanilla.container_panel_sdk(th, "fc.cfg.panel", title, panel_r)
+
+    let well_r: marrow.Rect = marrow.rect(
+        panel_x + CFG_PAD,
+        panel_y + CFG_HEADER_H,
+        panel_w - CFG_PAD * 2.0f32,
+        panel_h - CFG_HEADER_H - CFG_FOOTER_H,
+    )
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "fc.cfg.well", well_r)
+
+    let content_h: f32 = config_content_height(sc)
+    let needs_scroll: bool = content_h > inner.h
+    let list_w: f32 = if needs_scroll { inner.w - CFG_SCROLLBAR_W - 2.0f32 } else { inner.w }
+    let list_r: marrow.Rect = marrow.rect(inner.x, inner.y, list_w, inner.h)
+
+    if needs_scroll {
+        let wheel_y: f32 = marrow.Ui.scroll_offset("fc.cfg.scroll", inner, content_h, inner.h, 20.0f32)
+        let track_r: marrow.Rect = marrow.rect(inner.x + inner.w - CFG_SCROLLBAR_W, inner.y, CFG_SCROLLBAR_W, inner.h)
+        let next_y: f32 = kit_vanilla.mc_scrollbar_sdk(th, "fc.cfg.scrollbar", track_r, inner.h, content_h, wheel_y)
+        if next_y != wheel_y {
+            marrow.Ui.set_scroll_offset("fc.cfg.scroll", next_y)
+        }
+        sc.scroll_y = next_y
+    } else {
+        if sc.scroll_y != 0.0f32 {
+            marrow.Ui.set_scroll_offset("fc.cfg.scroll", 0.0f32)
+        }
+        sc.scroll_y = 0.0f32
+    }
+
+    let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+    let in_list: bool = point_in_rect(mx, my, list_r)
+    let not_capturing: bool = sc.capturing_kb == CAPTURE_NONE
+
+    marrow.Ui.push_clip(list_r)
+    let rx: f32 = snap_i(list_r.x + 2.0f32)
+    let rw: f32 = snap_i(list_r.w - 4.0f32)
+    let cx: f32 = rx + CFG_INDENT
+    let cw: f32 = rw - CFG_INDENT
+    let y: f32 = snap_i(list_r.y + 4.0f32 - sc.scroll_y)
+
+    let focused: bool = false
+    let tip_title: str = ""
+    let tip_body: str = ""
+
+    // 0. Key Bindings
+    let l_c0: str = localize_or("freecam.config.controls.label", "Key Bindings")
+    let (e0, h0): (bool, bool) = render_cat_header("fc.cat.0", l_c0, sc.expanded[CAT_CONTROLS], rx, y, rw, list_r, mx, my, in_list, not_capturing)
+    sc.expanded[CAT_CONTROLS] = e0
+    if h0 { tip_title = l_c0; tip_body = localize_or("freecam.config.controls.tooltip", "Freecam key bindings.") }
+    y += CFG_CAT_H
+    if sc.expanded[CAT_CONTROLS] {
+        let ki: u64 = 0u64
+        while ki < sc.draft_keys.len() {
+            let rr: marrow.Rect = marrow.rect(cx, y, cw, CFG_ROW_H)
+            if row_visible(y, CFG_ROW_H, list_r) {
+                let is_cap: bool = sc.capturing_kb == ki.to_u8()
+                let hov: bool = in_list && point_in_rect(mx, my, rr)
+                draw_child_bg(rr, rx, (ki % 2u64) == 1u64, hov && not_capturing)
+                let cy: f32 = snap_i(y + (CFG_ROW_H - CFG_CTRL_H) * 0.5f32)
+                let rst_r: marrow.Rect = marrow.rect(snap_i(cx + cw - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+                let kw: f32 = if cw > 260.0f32 { CFG_KEY_W } else { snap_i(cw * 0.36f32) }
+                let btn_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - kw), cy, kw, CFG_CTRL_H)
+                let klbl: str = localize_or(keybind_name_key(ki), keybind_fallback_label(ki))
+                draw_clipped_label(th, "fc.kb.${ki}.lbl", klbl, cx + 4.0f32, y, btn_r.x - cx - 8.0f32, CFG_ROW_H, not_capturing || is_cap)
+                let raw_val: str = sc.draft_keys[ki].label.clone()
+                let btn_txt: str = if is_cap { "§e> §f${raw_val} §e<" } else { raw_val }
+                let can_click: bool = not_capturing || is_cap
+                if kit_vanilla.mc_button_sdk(th, "fc.kb.${ki}.btn", btn_txt, can_click, btn_r) {
+                    if not_capturing {
+                        sc.capturing_kb = ki.to_u8()
+                        marrow.Ui.set_focus(0u64)
+                    }
+                }
+                let is_mod: bool = sc.draft_keys[ki].current != sc.draft_keys[ki].default_target
+                if kit_vanilla.mc_button_sdk(th, "fc.kb.${ki}.rst", "R", not_capturing && is_mod, rst_r) {
+                    let dt: KeyTarget = sc.draft_keys[ki].default_target
+                    let dl: str = sc.draft_keys[ki].default_label.clone()
+                    sc.draft_keys[ki].current = dt
+                    sc.draft_keys[ki].label = dl
+                    sc.draft_keys[ki].reset_requested = true
+                }
+            }
+            y += CFG_ROW_H
+            ki += 1u64
+        }
+    }
+
+    // 1. Movement Options
+    let l_c1: str = localize_or("freecam.config.movement.label", "Movement Options")
+    let (e1, h1): (bool, bool) = render_cat_header("fc.cat.1", l_c1, sc.expanded[CAT_MOVEMENT], rx, y, rw, list_r, mx, my, in_list, not_capturing)
+    sc.expanded[CAT_MOVEMENT] = e1
+    if h1 { tip_title = l_c1; tip_body = localize_or("freecam.config.movement.tooltip", "How the camera moves.") }
+    y += CFG_CAT_H
+    if sc.expanded[CAT_MOVEMENT] {
+        let l_fm: str = localize_or("freecam.config.movement.flightMode.label", "Flight Mode")
+        let (fm_c, fm_r, fm_h): (bool, bool, bool) = render_cycle_row(
+            th, "fc.mv.mode", l_fm, flight_mode_label(sc.draft.flight_mode),
+            sc.draft.flight_mode != .Default, not_capturing, rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, false, mx, my, in_list,
+        )
+        if fm_c { sc.draft.flight_mode = flight_mode_next(sc.draft.flight_mode) }
+        if fm_r { sc.draft.flight_mode = .Default }
+        if fm_h { tip_title = l_fm; tip_body = localize_or("freecam.config.movement.flightMode.tooltip", "The type of flight used by freecam.") }
+        y += CFG_ROW_H
+
+        let spd_tmpl: str = localize_or("freecam.config.movement.speed.value", "Value: %01.2f")
+        let l_hs: str = localize_or("freecam.config.movement.speed.horizontal.label", "Horizontal Speed")
+        let (nhs, hs_h): (f64, bool) = render_speed_row(
+            th, "fc.mv.hspeed", l_hs, spd_tmpl, sc.draft.horizontal_speed,
+            not_capturing, rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, true, mx, my, in_list,
+        )
+        sc.draft.horizontal_speed = nhs
+        if hs_h { tip_title = l_hs; tip_body = localize_or("freecam.config.movement.speed.horizontal.tooltip", "The horizontal speed of freecam.") }
+        y += CFG_ROW_H
+
+        let l_vs: str = localize_or("freecam.config.movement.speed.vertical.label", "Vertical Speed")
+        let (nvs, vs_h): (f64, bool) = render_speed_row(
+            th, "fc.mv.vspeed", l_vs, spd_tmpl, sc.draft.vertical_speed,
+            not_capturing, rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, false, mx, my, in_list,
+        )
+        sc.draft.vertical_speed = nvs
+        if vs_h { tip_title = l_vs; tip_body = localize_or("freecam.config.movement.speed.vertical.tooltip", "The vertical speed of freecam.") }
+        y += CFG_ROW_H
+    }
+
+    // 2. Collision Options
+    let l_c2: str = localize_or("freecam.config.collision.label", "Collision Options")
+    let (e2, h2): (bool, bool) = render_cat_header("fc.cat.2", l_c2, sc.expanded[CAT_COLLISION], rx, y, rw, list_r, mx, my, in_list, not_capturing)
+    sc.expanded[CAT_COLLISION] = e2
+    if h2 { tip_title = l_c2; tip_body = localize_or("freecam.config.collision.tooltip", "Which blocks you can travel through in freecam.") }
+    y += CFG_CAT_H
+    if sc.expanded[CAT_COLLISION] {
+        let sub_en: bool = not_capturing && !sc.draft.ignore_all
+        let l_it: str = localize_or("freecam.config.collision.ignoreTransparent.label", "Ignore Transparent Blocks")
+        let (nit, it_h): (bool, bool) = render_toggle_row(
+            th, "fc.col.trans", l_it, sc.draft.ignore_transparent, false, sub_en,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, false, mx, my, in_list,
+        )
+        sc.draft.ignore_transparent = nit
+        if it_h { tip_title = l_it; tip_body = localize_or("freecam.config.collision.ignoreTransparent.tooltip", "Allows travelling through transparent blocks in freecam.") }
+        y += CFG_ROW_H
+
+        let l_io: str = localize_or("freecam.config.collision.ignoreOpenable.label", "Ignore Openable Blocks")
+        let (nio, io_h): (bool, bool) = render_toggle_row(
+            th, "fc.col.open", l_io, sc.draft.ignore_openable, false, sub_en,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, true, mx, my, in_list,
+        )
+        sc.draft.ignore_openable = nio
+        if io_h { tip_title = l_io; tip_body = localize_or("freecam.config.collision.ignoreOpenable.tooltip", "Allows travelling through doors/trapdoors/gates in freecam.") }
+        y += CFG_ROW_H
+
+        let l_ic: str = localize_or("freecam.config.collision.ignoreCustom.label", "Custom Ignore List")
+        let (nic, ic_h): (bool, bool) = render_toggle_row(
+            th, "fc.col.custom", l_ic, sc.draft.ignore_custom, false, sub_en,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, false, mx, my, in_list,
+        )
+        sc.draft.ignore_custom = nic
+        if ic_h { tip_title = l_ic; tip_body = localize_or("freecam.config.collision.ignoreCustom.tooltip", "Allows travelling through specific blocks in freecam.") }
+        y += CFG_ROW_H
+
+        if sc.draft.ignore_custom {
+            let l_ids: str = localize_or("freecam.config.collision.whitelist.ids.label", "Ignore IDs")
+            let (ny1, f1, hh1): (f32, bool, bool) = render_str_list(
+                th, "fc.col.ids", l_ids, "grass_block or mod:block", LIST_KIND_BLOCK_ID, sub_en,
+                mut sc.draft.whitelist_ids, mut sc.add_id_text, rx, cx, y, cw, list_r, mx, my, in_list,
+            )
+            y = ny1
+            if f1 { focused = true }
+            if hh1 {
+                tip_title = l_ids
+                tip_body = join_two_lines(
+                    localize_or("freecam.config.collision.whitelist.ids.tooltip[0]", "Use block id, e.g. \"grass_block\"."),
+                    localize_or("freecam.config.collision.whitelist.ids.tooltip[1]", "If the namespace is omitted, \"minecraft:\" is assumed."),
+                )
+            }
+
+            let l_pat: str = localize_or("freecam.config.collision.whitelist.patterns.label", "Ignore Regular Expressions")
+            let (ny2, f2, hh2): (f32, bool, bool) = render_str_list(
+                th, "fc.col.pats", l_pat, "minecraft:.*_glass", LIST_KIND_REGEX, sub_en,
+                mut sc.draft.whitelist_patterns, mut sc.add_pattern_text, rx, cx, y, cw, list_r, mx, my, in_list,
+            )
+            y = ny2
+            if f2 { focused = true }
+            if hh2 {
+                tip_title = l_pat
+                tip_body = join_two_lines(
+                    localize_or("freecam.config.collision.whitelist.patterns.tooltip[0]", "Use Regular Expression syntax."),
+                    localize_or("freecam.config.collision.whitelist.patterns.tooltip[1]", "Matched against full block id, e.g. \"minecraft:grass_block\"."),
+                )
+            }
+        }
+
+        let l_ia: str = localize_or("freecam.config.collision.ignoreAll.label", "Ignore All Collision")
+        let (nia, ia_h): (bool, bool) = render_toggle_row(
+            th, "fc.col.all", l_ia, sc.draft.ignore_all, true, not_capturing,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, true, mx, my, in_list,
+        )
+        sc.draft.ignore_all = nia
+        if ia_h {
+            tip_title = l_ia
+            tip_body = join_two_lines(
+                localize_or("freecam.config.collision.ignoreAll.tooltip[0]", "Allows travelling through all blocks in freecam."),
+                localize_or("freecam.config.collision.ignoreAll.tooltip[1]", "§eOverrides above settings."),
+            )
+        }
+        y += CFG_ROW_H
+
+        let l_ac: str = localize_or("freecam.config.collision.alwaysCheck.label", "Always Check Initial Collision")
+        let (nac, ac_h): (bool, bool) = render_toggle_row(
+            th, "fc.col.always", l_ac, sc.draft.always_check, false, not_capturing,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, false, mx, my, in_list,
+        )
+        sc.draft.always_check = nac
+        if ac_h {
+            tip_title = l_ac
+            tip_body = join_two_lines(
+                localize_or("freecam.config.collision.alwaysCheck.tooltip[0]", "Whether §7Initial Perspective§r should check for"),
+                localize_or("freecam.config.collision.alwaysCheck.tooltip[1]", "collision, even when using §7Ignore All Collision§r."),
+            )
+        }
+        y += CFG_ROW_H
+    }
+
+    // 3. Visual Options
+    let l_c3: str = localize_or("freecam.config.visual.label", "Visual Options")
+    let (e3, h3): (bool, bool) = render_cat_header("fc.cat.3", l_c3, sc.expanded[CAT_VISUAL], rx, y, rw, list_r, mx, my, in_list, not_capturing)
+    sc.expanded[CAT_VISUAL] = e3
+    if h3 { tip_title = l_c3; tip_body = localize_or("freecam.config.visual.tooltip", "The look of freecam.") }
+    y += CFG_CAT_H
+    if sc.expanded[CAT_VISUAL] {
+        let l_p: str = localize_or("freecam.config.visual.perspective.label", "Initial Perspective")
+        let (pc, pr, ph): (bool, bool, bool) = render_cycle_row(
+            th, "fc.vis.persp", l_p, perspective_label(sc.draft.perspective),
+            sc.draft.perspective != .Inside, not_capturing, rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, false, mx, my, in_list,
+        )
+        if pc { sc.draft.perspective = perspective_next(sc.draft.perspective) }
+        if pr { sc.draft.perspective = .Inside }
+        if ph { tip_title = l_p; tip_body = localize_or("freecam.config.visual.perspective.tooltip", "The initial perspective of the camera.") }
+        y += CFG_ROW_H
+
+        let l_sp: str = localize_or("freecam.config.visual.showPlayer.label", "Show Player")
+        let (nsp, sp_h): (bool, bool) = render_toggle_row(
+            th, "fc.vis.player", l_sp, sc.draft.show_player, true, not_capturing,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, true, mx, my, in_list,
+        )
+        sc.draft.show_player = nsp
+        if sp_h { tip_title = l_sp; tip_body = localize_or("freecam.config.visual.showPlayer.tooltip", "Shows your player in its original position.") }
+        y += CFG_ROW_H
+
+        let l_op: str = localize_or("freecam.config.visual.outlinePlayer.label", "Outline Player")
+        let (nop, op_h): (bool, bool) = render_toggle_row(
+            th, "fc.vis.outline", l_op, sc.draft.outline_player, false, not_capturing && sc.draft.show_player,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, false, mx, my, in_list,
+        )
+        sc.draft.outline_player = nop
+        if op_h {
+            tip_title = l_op
+            tip_body = join_two_lines(
+                localize_or("freecam.config.visual.outlinePlayer.tooltip[0]", "Apply an outline to your player when activating Freecam."),
+                localize_or("freecam.config.visual.outlinePlayer.tooltip[1]", "The outline can also be controlled using the \"Toggle Player Outline\" keybind."),
+            )
+        }
+        y += CFG_ROW_H
+
+        let l_sh: str = localize_or("freecam.config.visual.showHand.label", "Show Hand")
+        let (nsh, sh_h): (bool, bool) = render_toggle_row(
+            th, "fc.vis.hand", l_sh, sc.draft.show_hand, false, not_capturing,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, true, mx, my, in_list,
+        )
+        sc.draft.show_hand = nsh
+        if sh_h { tip_title = l_sh; tip_body = localize_or("freecam.config.visual.showHand.tooltip", "Whether you can see your hand in freecam.") }
+        y += CFG_ROW_H
+
+        let l_fb: str = localize_or("freecam.config.visual.fullBright.label", "Full Brightness")
+        let (nfb, fb_h): (bool, bool) = render_toggle_row(
+            th, "fc.vis.bright", l_fb, sc.draft.full_bright, false, not_capturing,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, false, mx, my, in_list,
+        )
+        sc.draft.full_bright = nfb
+        if fb_h { tip_title = l_fb; tip_body = localize_or("freecam.config.visual.fullBright.tooltip", "Increases brightness while in freecam.") }
+        y += CFG_ROW_H
+
+        let l_sf: str = localize_or("freecam.config.visual.showSubmersionFog.label", "Show Submersion Fog")
+        let (nsf, sf_h): (bool, bool) = render_toggle_row(
+            th, "fc.vis.fog", l_sf, sc.draft.show_submersion, false, not_capturing,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, true, mx, my, in_list,
+        )
+        sc.draft.show_submersion = nsf
+        if sf_h { tip_title = l_sf; tip_body = localize_or("freecam.config.visual.showSubmersionFog.tooltip", "Whether you see a fog overlay underwater, in lava, or powdered snow.") }
+        y += CFG_ROW_H
+    }
+
+    // 4. Utility Options
+    let l_c4: str = localize_or("freecam.config.utility.label", "Utility Options")
+    let (e4, h4): (bool, bool) = render_cat_header("fc.cat.4", l_c4, sc.expanded[CAT_UTILITY], rx, y, rw, list_r, mx, my, in_list, not_capturing)
+    sc.expanded[CAT_UTILITY] = e4
+    if h4 { tip_title = l_c4; tip_body = localize_or("freecam.config.utility.tooltip", "Freecam enhancements.") }
+    y += CFG_CAT_H
+    if sc.expanded[CAT_UTILITY] {
+        let l_dd: str = localize_or("freecam.config.utility.disableOnDamage.label", "Disable on Damage")
+        let (ndd, dd_h): (bool, bool) = render_toggle_row(
+            th, "fc.ut.dmg", l_dd, sc.draft.disable_on_damage, true, not_capturing,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, false, mx, my, in_list,
+        )
+        sc.draft.disable_on_damage = ndd
+        if dd_h { tip_title = l_dd; tip_body = localize_or("freecam.config.utility.disableOnDamage.tooltip", "Disables freecam when damage is received.") }
+        y += CFG_ROW_H
+
+        let l_fp: str = localize_or("freecam.config.utility.freezePlayer.label", "Freeze Player")
+        let (nfp, fp_h): (bool, bool) = render_toggle_row(
+            th, "fc.ut.freeze", l_fp, sc.draft.freeze_player, false, not_capturing,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, true, mx, my, in_list,
+        )
+        sc.draft.freeze_player = nfp
+        if fp_h {
+            tip_title = l_fp
+            tip_body = join_two_lines(
+                localize_or("freecam.config.utility.freezePlayer.tooltip[0]", "Prevents player movement while freecam is active."),
+                localize_or("freecam.config.utility.freezePlayer.tooltip[1]", "§cWARNING: Multiplayer usage not advised."),
+            )
+        }
+        y += CFG_ROW_H
+
+        let l_ai: str = localize_or("freecam.config.utility.interact.allow.label", "Allow Interaction")
+        let (nai, ai_h): (bool, bool) = render_toggle_row(
+            th, "fc.ut.interact", l_ai, sc.draft.allow_interact, false, not_capturing,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, false, mx, my, in_list,
+        )
+        sc.draft.allow_interact = nai
+        if ai_h {
+            tip_title = l_ai
+            tip_body = join_two_lines(
+                localize_or("freecam.config.utility.interact.allow.tooltip[0]", "Whether you can interact with blocks/entities in freecam."),
+                localize_or("freecam.config.utility.interact.allow.tooltip[1]", "§cWARNING: Multiplayer usage not advised."),
+            )
+        }
+        y += CFG_ROW_H
+
+        let l_im: str = localize_or("freecam.config.utility.interact.mode.label", "Interaction Mode")
+        let (imc, imr, imh): (bool, bool, bool) = render_cycle_row(
+            th, "fc.ut.imode", l_im, interaction_mode_label(sc.draft.interaction_mode),
+            sc.draft.interaction_mode != .Camera, not_capturing, rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, true, mx, my, in_list,
+        )
+        if imc { sc.draft.interaction_mode = interaction_mode_next(sc.draft.interaction_mode) }
+        if imr { sc.draft.interaction_mode = .Camera }
+        if imh { tip_title = l_im; tip_body = localize_or("freecam.config.utility.interact.mode.tooltip", "The source of block/entity interactions.") }
+        y += CFG_ROW_H
+    }
+
+    // 5. Multiplayer Options
+    let l_c5: str = localize_or("freecam.config.servers.label", "Multiplayer Options")
+    let (e5, h5): (bool, bool) = render_cat_header("fc.cat.5", l_c5, sc.expanded[CAT_SERVERS], rx, y, rw, list_r, mx, my, in_list, not_capturing)
+    sc.expanded[CAT_SERVERS] = e5
+    if h5 { tip_title = l_c5; tip_body = localize_or("freecam.config.servers.tooltip", "Options relating to multiplayer servers.") }
+    y += CFG_CAT_H
+    if sc.expanded[CAT_SERVERS] {
+        let l_sm: str = localize_or("freecam.config.servers.mode.label", "Restriction mode")
+        let (smc, smr, smh): (bool, bool, bool) = render_cycle_row(
+            th, "fc.srv.mode", l_sm, server_mode_label(sc.draft.server_mode),
+            sc.draft.server_mode != .None, not_capturing, rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, false, mx, my, in_list,
+        )
+        if smc { sc.draft.server_mode = server_restriction_next(sc.draft.server_mode) }
+        if smr { sc.draft.server_mode = .None }
+        if smh {
+            tip_title = l_sm
+            tip_body = join_two_lines(
+                localize_or("freecam.config.servers.mode.tooltip[0]", "Allow or disallow use of freecam on certain servers."),
+                localize_or("freecam.config.servers.mode.tooltip[1]", "(using either a whitelist or blacklist)."),
+            )
+        }
+        y += CFG_ROW_H
+
+        if sc.draft.server_mode == .Whitelist {
+            let l_wl: str = localize_or("freecam.config.servers.whitelist.label", "Whitelist:")
+            let (ny, f, _hh): (f32, bool, bool) = render_str_list(
+                th, "fc.srv.wl", l_wl, "play.example.com", LIST_KIND_SERVER, not_capturing,
+                mut sc.draft.server_whitelist, mut sc.add_srv_wl_text, rx, cx, y, cw, list_r, mx, my, in_list,
+            )
+            y = ny
+            if f { focused = true }
+        } else if sc.draft.server_mode == .Blacklist {
+            let l_bl: str = localize_or("freecam.config.servers.blacklist.label", "Blacklist:")
+            let (ny, f, _hh): (f32, bool, bool) = render_str_list(
+                th, "fc.srv.bl", l_bl, "play.example.com", LIST_KIND_SERVER, not_capturing,
+                mut sc.draft.server_blacklist, mut sc.add_srv_bl_text, rx, cx, y, cw, list_r, mx, my, in_list,
+            )
+            y = ny
+            if f { focused = true }
+        }
+    }
+
+    // 6. Notification Options
+    let l_c6: str = localize_or("freecam.config.notification.label", "Notification Options")
+    let (e6, h6): (bool, bool) = render_cat_header("fc.cat.6", l_c6, sc.expanded[CAT_NOTIFICATION], rx, y, rw, list_r, mx, my, in_list, not_capturing)
+    sc.expanded[CAT_NOTIFICATION] = e6
+    if h6 { tip_title = l_c6; tip_body = localize_or("freecam.config.notification.tooltip", "Show or hide notifications.") }
+    y += CFG_CAT_H
+    if sc.expanded[CAT_NOTIFICATION] {
+        let l_nf: str = localize_or("freecam.config.notification.freecam.label", "Freecam Notifications")
+        let (nnf, nf_h): (bool, bool) = render_toggle_row(
+            th, "fc.nt.fc", l_nf, sc.draft.notify_freecam, true, not_capturing,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, false, mx, my, in_list,
+        )
+        sc.draft.notify_freecam = nnf
+        if nf_h { tip_title = l_nf; tip_body = localize_or("freecam.config.notification.freecam.tooltip", "Notifies you when entering/exiting freecam.") }
+        y += CFG_ROW_H
+
+        let l_nt: str = localize_or("freecam.config.notification.tripod.label", "Tripod Notifications")
+        let (nnt, nt_h): (bool, bool) = render_toggle_row(
+            th, "fc.nt.tr", l_nt, sc.draft.notify_tripod, true, not_capturing,
+            rx, marrow.rect(cx, y, cw, CFG_ROW_H), list_r, true, mx, my, in_list,
+        )
+        sc.draft.notify_tripod = nnt
+        if nt_h { tip_title = l_nt; tip_body = localize_or("freecam.config.notification.tripod.tooltip", "Notifies you when entering/exiting tripod cameras.") }
+        y += CFG_ROW_H
+    }
+    let _end_y: f32 = y
+
+    sc.any_input_focused = focused
+    marrow.Ui.pop_clip()
+
+    // Footer: Reset (left), Cancel + Done (right)
+    let btn_y: f32 = snap_i(panel_y + panel_h - 23.0f32)
+    let btn_h: f32 = 18.0f32
+    let reset_w: f32 = 68.0f32
+    let cancel_w: f32 = 68.0f32
+    let done_w: f32 = 76.0f32
+    let gap: f32 = 4.0f32
+
+    let reset_r: marrow.Rect = marrow.rect(panel_x + CFG_PAD, btn_y, reset_w, btn_h)
+    let done_r: marrow.Rect = marrow.rect(panel_x + panel_w - CFG_PAD - done_w, btn_y, done_w, btn_h)
+    let cancel_r: marrow.Rect = marrow.rect(done_r.x - gap - cancel_w, btn_y, cancel_w, btn_h)
+
+    let can_reset: bool = not_capturing && (!config_is_default(sc.draft) || draft_keys_any_non_default(sc))
+    let reset_lbl: str = localize_or("controls.reset", "Reset")
+    let cancel_lbl: str = localize_or("gui.cancel", "Cancel")
+    let done_lbl: str = localize_or("gui.done", "Done")
+
+    if kit_vanilla.mc_button_sdk(th, "fc.cfg.reset", reset_lbl, can_reset, reset_r) {
+        sc.draft = Config.defaults()
+        sc.add_id_text = ""
+        sc.add_pattern_text = ""
+        sc.add_srv_wl_text = ""
+        sc.add_srv_bl_text = ""
+        let ri: u64 = 0u64
+        while ri < sc.draft_keys.len() {
+            let dt: KeyTarget = sc.draft_keys[ri].default_target
+            let dl: str = sc.draft_keys[ri].default_label.clone()
+            sc.draft_keys[ri].current = dt
+            sc.draft_keys[ri].label = dl
+            sc.draft_keys[ri].reset_requested = true
+            ri += 1u64
+        }
+        sc.any_input_focused = false
+        marrow.Ui.set_focus(0u64)
+    }
+
+    let action: ConfigScreenAction = .None
+    if kit_vanilla.mc_button_sdk(th, "fc.cfg.cancel", cancel_lbl, not_capturing, cancel_r) {
+        action = .CancelAndClose
+    }
+    if kit_vanilla.mc_button_sdk(th, "fc.cfg.done", done_lbl, not_capturing, done_r) {
+        action = .SaveAndClose
+    }
+
+    if tip_title.len() > 0u64 && tip_body.len() > 0u64 && !focused && not_capturing {
+        let lines: Vec<str> = tip_body.lines()
+        kit_vanilla.mc_tooltip_themed_sdk(th, "fc.cfg.tooltip", tip_title, lines.view_of())
+    }
+
+    marrow.Ui.pop_layer()
+    action
+}

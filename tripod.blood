@@ -1,0 +1,202 @@
+namespace freecam
+
+// Per-dimension tripod camera registry (slots #1..#9), matching upstream
+// `TripodSlot` and `TripodRegistry`.
+
+/// Sentinel slot value representing no active tripod camera.
+pub const TRIPOD_NONE: u8 = 0u8
+/// Lowest valid tripod camera slot (`#1`).
+pub const TRIPOD_MIN: u8 = 1u8
+/// Highest valid tripod camera slot (`#9`).
+pub const TRIPOD_MAX: u8 = 9u8
+/// Number of tripod camera slots per dimension.
+pub const TRIPOD_SLOT_COUNT: u64 = 9u64
+/// Maximum distinct dimensions retained in `TripodRegistry` to bound memory.
+pub const MAX_TRIPOD_DIMENSIONS: u64 = 64u64
+
+/// Returns `true` when `slot` is a valid tripod slot (`1..=9`).
+@budget(max_heap_allocs: 0)
+pub fn tripod_slot_valid(slot: u8) -> bool {
+    slot >= TRIPOD_MIN && slot <= TRIPOD_MAX
+}
+
+/// Returns the upstream `TripodSlot.toString()` label (`"#1"`..`"#9"`, or `"None"`).
+@budget(max_heap_allocs: 0)
+pub fn tripod_slot_label(slot: u8) -> str {
+    if slot == 1u8 { "#1" }
+    else if slot == 2u8 { "#2" }
+    else if slot == 3u8 { "#3" }
+    else if slot == 4u8 { "#4" }
+    else if slot == 5u8 { "#5" }
+    else if slot == 6u8 { "#6" }
+    else if slot == 7u8 { "#7" }
+    else if slot == 8u8 { "#8" }
+    else if slot == 9u8 { "#9" }
+    else { "None" }
+}
+
+/// Maps a GLFW digit key (`KEY_1`..`KEY_9`) to a tripod slot (`1..=9`), or `TRIPOD_NONE`.
+@budget(max_heap_allocs: 0)
+pub fn tripod_slot_from_glfw_key(glfw_key: u32) -> u8 {
+    if glfw_key >= marrow.KEY_1 && glfw_key <= marrow.KEY_9 {
+        (glfw_key - marrow.KEY_1 + 1u32).to_u8()
+    } else {
+        TRIPOD_NONE
+    }
+}
+
+/// Maps a vanilla `key.hotbar.<1..9>` binding name to a tripod slot (`1..=9`), or `TRIPOD_NONE`.
+@budget(max_heap_allocs: 0)
+pub fn tripod_slot_from_hotbar_name(name: str) -> u8 {
+    if name == "key.hotbar.1" { 1u8 }
+    else if name == "key.hotbar.2" { 2u8 }
+    else if name == "key.hotbar.3" { 3u8 }
+    else if name == "key.hotbar.4" { 4u8 }
+    else if name == "key.hotbar.5" { 5u8 }
+    else if name == "key.hotbar.6" { 6u8 }
+    else if name == "key.hotbar.7" { 7u8 }
+    else if name == "key.hotbar.8" { 8u8 }
+    else if name == "key.hotbar.9" { 9u8 }
+    else { TRIPOD_NONE }
+}
+
+/// Stored tripod slots for one dimension type.
+@derive(Copy)
+pub struct DimTripods {
+    /// Dimension-type key (from `WorldIdentity.dim_type_hash`, else `dim_key_hash` or numeric `dim`).
+    pub dim_key: u64
+    /// Bitmask of occupied slots (bit `slot - 1`).
+    pub occupied: u16
+    /// Saved camera positions indexed by `slot - 1`.
+    pub slots: [FreecamPosition; 9]
+}
+
+priv fn dim_tripods_new(dim_key: u64) -> DimTripods {
+    DimTripods {
+        dim_key,
+        occupied: 0u16,
+        slots: [freecam_pos_zero(); 9],
+    }
+}
+
+/// Session-only registry of saved tripod camera positions grouped by dimension type.
+/// Cleared on disconnect, world swap, and shutdown.
+pub struct TripodRegistry {
+    /// Per-dimension slot tables (bounded to `MAX_TRIPOD_DIMENSIONS`).
+    pub dims: Vec<DimTripods>
+}
+
+/// Creates an empty `TripodRegistry`.
+pub fn TripodRegistry.new() -> TripodRegistry {
+    TripodRegistry { dims: Vec.new<DimTripods>() }
+}
+
+/// Computes the canonical dimension-type key matching upstream `MC.level.dimensionType()`.
+@budget(max_heap_allocs: 0)
+pub fn tripod_dim_key(dim_type_hash: u64, dim_key_hash: u64, dim: i32) -> u64 {
+    if dim_type_hash != 0u64 {
+        dim_type_hash
+    } else if dim_key_hash != 0u64 {
+        dim_key_hash
+    } else {
+        let raw: u64 = (dim.to_i64() + 0x1_0000_0000i64).to_u64()
+        raw ^ 0x5452_4950_4F44_0001u64
+    }
+}
+
+/// Looks up the saved `FreecamPosition` for `(dim_key, slot)`.
+@budget(max_heap_allocs: 0)
+pub fn TripodRegistry.get(reg: TripodRegistry, dim_key: u64, slot: u8) -> Option<FreecamPosition> {
+    if !tripod_slot_valid(slot) {
+        return .None
+    }
+    let idx: u64 = (slot - 1u8).to_u64()
+    let bit: u16 = 1u16 << (slot - 1u8).to_u16()
+    let i: u64 = 0u64
+    while i < reg.dims.len() {
+        if reg.dims[i].dim_key == dim_key {
+            if (reg.dims[i].occupied & bit) != 0u16 {
+                return .Some(reg.dims[i].slots[idx])
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Stores `pos` in `(dim_key, slot)` (ignores invalid slots or non-finite positions).
+pub fn TripodRegistry.put(mut reg: TripodRegistry, dim_key: u64, slot: u8, pos: FreecamPosition) {
+    if !tripod_slot_valid(slot) || !freecam_pos_is_finite(pos) {
+        return
+    }
+    let idx: u64 = (slot - 1u8).to_u64()
+    let bit: u16 = 1u16 << (slot - 1u8).to_u16()
+    let i: u64 = 0u64
+    while i < reg.dims.len() {
+        if reg.dims[i].dim_key == dim_key {
+            reg.dims[i].slots[idx] = pos
+            reg.dims[i].occupied = reg.dims[i].occupied | bit
+            return
+        }
+        i += 1u64
+    }
+    let entry: DimTripods = dim_tripods_new(dim_key)
+    entry.slots[idx] = pos
+    entry.occupied = bit
+    if reg.dims.len() >= MAX_TRIPOD_DIMENSIONS {
+        // Evict oldest dimension table to keep memory strictly bounded.
+        let k: u64 = 0u64
+        while k + 1u64 < reg.dims.len() {
+            reg.dims[k] = reg.dims[k + 1u64]
+            k += 1u64
+        }
+        reg.dims[reg.dims.len() - 1u64] = entry
+    } else {
+        reg.dims.push(entry)
+    }
+}
+
+/// Removes any saved position in `(dim_key, slot)`.
+@budget(max_heap_allocs: 0)
+pub fn TripodRegistry.clear_slot(mut reg: TripodRegistry, dim_key: u64, slot: u8) {
+    if !tripod_slot_valid(slot) {
+        return
+    }
+    let idx: u64 = (slot - 1u8).to_u64()
+    let bit: u16 = 1u16 << (slot - 1u8).to_u16()
+    let i: u64 = 0u64
+    while i < reg.dims.len() {
+        if reg.dims[i].dim_key == dim_key {
+            reg.dims[i].occupied = reg.dims[i].occupied & (0xFFFFu16 ^ bit)
+            reg.dims[i].slots[idx] = freecam_pos_zero()
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Clears all saved tripod positions across every dimension.
+@budget(max_heap_allocs: 0)
+pub fn TripodRegistry.clear(mut reg: TripodRegistry) {
+    reg.dims.clear()
+}
+
+/// Returns the total number of occupied tripod slots across all dimensions.
+@budget(max_heap_allocs: 0)
+pub fn TripodRegistry.count_saved(reg: TripodRegistry) -> u32 {
+    let total: u32 = 0u32
+    let i: u64 = 0u64
+    while i < reg.dims.len() {
+        let m: u16 = reg.dims[i].occupied
+        let b: u16 = 0u16
+        while b < 9u16 {
+            if (m & (1u16 << b)) != 0u16 {
+                total += 1u32
+            }
+            b += 1u16
+        }
+        i += 1u64
+    }
+    total
+}

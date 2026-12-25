@@ -1,0 +1,606 @@
+namespace freecam
+
+// Comprehensive unit, property, edge-case, ReDoS, and `@budget(max_heap_allocs: 0)`
+// tests for Freecam's pure-Blood modules.
+
+priv fn near_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn near_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@overflow(wrap)
+priv fn xorshift64(mut s: u64) -> u64 {
+    let x: u64 = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s = x
+    x
+}
+
+priv fn make_snap(x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> PlayerSnapshot {
+    PlayerSnapshot {
+        x, y, z,
+        eye_height: DEFAULT_STANDING_EYE_HEIGHT,
+        yaw, pitch,
+        sneaking: false,
+        camera_type: marrow.CAMERA_TYPE_FIRST_PERSON,
+        dim: 0i32,
+        dim_key: tripod_dim_key(101u64, 0u64, 0i32),
+    }
+}
+
+test "content_registers_all_five_keybinds" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let .Ok(raw) = b.finish_checked() else {
+        assert false
+        return
+    }
+    assert content.ContentPackView.open(raw.view_of()).is_ok()
+    assert content.count_of(raw.view_of(), content.TBL_KEYBIND) == 5u32
+
+    let h0: u64 = keybind_def_hash(KB_IDX_TOGGLE)
+    let .Some(kb0) = content.find_keybind(raw.view_of(), h0) else {
+        assert false
+        return
+    }
+    assert kb0.default_key == DEFAULT_TOGGLE_KEY_GLFW
+    assert kb0.default_key == 293u16
+    assert kb0.context == content.KEYCTX_INGAME
+
+    let i: u64 = 1u64
+    while i < FREECAM_KEYBIND_COUNT {
+        let hi: u64 = keybind_def_hash(i)
+        let .Some(kbi) = content.find_keybind(raw.view_of(), hi) else {
+            assert false
+            return
+        }
+        assert kbi.default_key == 0u16
+        assert kbi.context == content.KEYCTX_INGAME
+        assert keybind_index_for_name(keybind_name_key(i)) == .Some(i)
+        i += 1u64
+    }
+    assert keybind_index_for_name("key.freecam.unknown").is_none()
+}
+
+test "config_defaults_match_upstream_dto_v161" {
+    let c: Config = Config.defaults()
+    assert config_is_default(c)
+    assert c.flight_mode == .Default
+    assert near_f64(c.horizontal_speed, 1.0f64, 1.0e-9f64)
+    assert near_f64(c.vertical_speed, 1.0f64, 1.0e-9f64)
+    // Exact ModConfigDTO.java defaults (ignoreTransparent/ignoreOpenable are false, ignoreAll is true).
+    assert !c.ignore_transparent
+    assert !c.ignore_openable
+    assert !c.ignore_custom
+    assert c.whitelist_ids.is_empty()
+    assert c.whitelist_patterns.is_empty()
+    assert c.ignore_all
+    assert !c.always_check
+    assert c.perspective == .Inside
+    assert c.show_player
+    assert !c.show_hand
+    assert !c.full_bright
+    assert !c.show_submersion
+    assert !c.outline_player
+    assert c.disable_on_damage
+    assert !c.freeze_player
+    assert !c.allow_interact
+    assert c.interaction_mode == .Camera
+    assert c.server_mode == .None
+    assert c.server_whitelist.is_empty()
+    assert c.server_blacklist.is_empty()
+    assert c.notify_freecam
+    assert c.notify_tripod
+
+    assert !should_check_initial_collision(c)
+    c.always_check = true
+    assert should_check_initial_collision(c)
+    c.always_check = false
+    c.ignore_all = false
+    assert should_check_initial_collision(c)
+    assert !config_is_default(c)
+}
+
+test "config_json_roundtrip_unknown_fields_and_corrupt_inputs" {
+    let c: Config = Config.defaults()
+    c.flight_mode = .Creative
+    c.horizontal_speed = 3.75f64
+    c.vertical_speed = 0.05f64
+    c.ignore_transparent = true
+    c.ignore_openable = true
+    c.ignore_custom = true
+    c.whitelist_ids.push("grass_block")
+    c.whitelist_ids.push("minecraft:oak_planks")
+    c.whitelist_patterns.push(r"^minecraft:.*_glass$")
+    c.whitelist_patterns.push(r"mod:a\.b[0-9]+")
+    c.ignore_all = false
+    c.always_check = true
+    c.perspective = .ThirdPersonMirror
+    c.show_player = false
+    c.show_hand = true
+    c.full_bright = true
+    c.show_submersion = true
+    c.outline_player = true
+    c.disable_on_damage = false
+    c.freeze_player = true
+    c.allow_interact = true
+    c.interaction_mode = .Player
+    c.server_mode = .Blacklist
+    c.server_whitelist.push("safe.example.com")
+    c.server_blacklist.push("mc.banned.example:25565")
+    c.notify_freecam = false
+    c.notify_tripod = false
+
+    let encoded: str = encode_config_json(c)
+    let .Some(d) = parse_config_json(encoded) else {
+        assert false
+        return
+    }
+    assert d.flight_mode == .Creative
+    assert near_f64(d.horizontal_speed, 3.75f64, 1.0e-9f64)
+    assert near_f64(d.vertical_speed, 0.05f64, 1.0e-9f64)
+    assert d.ignore_transparent && d.ignore_openable && d.ignore_custom
+    assert !d.ignore_all && d.always_check
+    assert d.whitelist_ids.len() == 2u64 && d.whitelist_ids[0u64] == "grass_block"
+    assert d.whitelist_patterns.len() == 2u64 && d.whitelist_patterns[0u64] == r"^minecraft:.*_glass$"
+    assert d.whitelist_patterns[1u64] == r"mod:a\.b[0-9]+"
+    assert d.perspective == .ThirdPersonMirror
+    assert !d.show_player && d.show_hand && d.full_bright && d.show_submersion && d.outline_player
+    assert !d.disable_on_damage && d.freeze_player && d.allow_interact && d.interaction_mode == .Player
+    assert d.server_mode == .Blacklist
+    assert d.server_whitelist.len() == 1u64 && d.server_blacklist.len() == 1u64
+    assert !d.notify_freecam && !d.notify_tripod
+
+    // Empty object -> defaults; unknown fields and wrong-typed fields tolerated.
+    let .Some(empty_cfg) = parse_config_json("  { } ") else { assert false; return }
+    assert config_is_default(empty_cfg)
+
+    let .Some(lenient) = parse_config_json(r#"{"future":{"x":[1,true,null,"ok"]},"movement":{"horizontalSpeed":99.5,"verticalSpeed":-4,"flightMode":"BOGUS","extra":123},"visual":{"showHand":"nope","fullBright":true}}"#) else {
+        assert false
+        return
+    }
+    assert near_f64(lenient.horizontal_speed, 10.0f64, 1.0e-9f64)
+    assert near_f64(lenient.vertical_speed, 0.0f64, 1.0e-9f64)
+    assert lenient.flight_mode == .Default
+    assert !lenient.show_hand && lenient.full_bright
+
+    // Corrupt JSON and multi-byte UTF-8 near keyword positions never trap.
+    assert parse_config_json("").is_none()
+    assert parse_config_json("{").is_none()
+    assert parse_config_json("[]").is_none()
+    assert parse_config_json(r#"{"a":1} trailing"#).is_none()
+    assert parse_config_json(r#"{"visual":{"showHand":té}}"#).is_none()
+    assert parse_config_json(r#"{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":1}}}}}}}}}}}}}}}}}}"#).is_none()
+    assert decode_str_list_json(r#"["ok", 123]"#, true).is_empty()
+    assert decode_str_list_json(r#"["a"]junk"#, true).is_empty()
+    assert decode_str_list_json(r#"["\uD800"]"#, true).is_empty()
+
+    // Formatting helpers.
+    assert format_speed_2dp(0.0f64) == "0.00"
+    assert format_speed_2dp(1.0f64) == "1.00"
+    assert format_speed_2dp(1.05f64) == "1.05"
+    assert format_speed_2dp(10.0f64) == "10.00"
+    assert format_speed_label("Value: %01.2f", 2.34f64) == "Value: 2.34"
+    assert format_speed_label("Wert: %01.2f", 0.07f64) == "Wert: 0.07"
+    assert format_one_arg("Opening camera %s", "#3") == "Opening camera #3"
+    assert format_one_arg(r"Cam %1$s!", "#9") == "Cam #9!"
+    assert normalize_block_id("  grass_block ") == "minecraft:grass_block"
+    assert normalize_block_id("enderio:conduit") == "enderio:conduit"
+}
+
+test "server_restriction_modes_and_singleplayer_exemption" {
+    let c: Config = Config.defaults()
+    c.server_whitelist.push("  Play.Allowed.Net ")
+    c.server_blacklist.push("MC.Banned.Org:25565")
+
+    c.server_mode = .None
+    assert !is_restricted_on_server(c, "")
+    assert !is_restricted_on_server(c, "mc.banned.org:25565")
+
+    c.server_mode = .Whitelist
+    // Empty server IP = singleplayer or hosted LAN -> never restricted.
+    assert !is_restricted_on_server(c, "")
+    assert !is_restricted_on_server(c, "play.allowed.net")
+    assert !is_restricted_on_server(c, "  PLAY.ALLOWED.NET  ")
+    assert is_restricted_on_server(c, "other.example.com")
+
+    c.server_mode = .Blacklist
+    assert !is_restricted_on_server(c, "")
+    assert is_restricted_on_server(c, "mc.banned.org:25565")
+    assert !is_restricted_on_server(c, "play.allowed.net")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_regex_find_zero_alloc(re: CompiledRegex, s: str) -> bool {
+    regex_find(re, s)
+}
+
+test "regex_engine_syntax_anchors_redos_and_zero_alloc" {
+    // Unanchored find semantics (matches Java Matcher::find).
+    let .Ok(r1) = regex_compile(r"_glass$") else { assert false; return }
+    assert run_regex_find_zero_alloc(r1, "minecraft:red_stained_glass")
+    assert !run_regex_find_zero_alloc(r1, "minecraft:red_stained_glass_pane")
+
+    let .Ok(r2) = regex_compile(r"^minecraft:(oak|birch|spruce)_(?:door|trapdoor)$") else { assert false; return }
+    assert run_regex_find_zero_alloc(r2, "minecraft:oak_door")
+    assert run_regex_find_zero_alloc(r2, "minecraft:spruce_trapdoor")
+    assert !run_regex_find_zero_alloc(r2, "minecraft:dark_oak_door")
+    assert !run_regex_find_zero_alloc(r2, "other:oak_door")
+
+    let .Ok(r3) = regex_compile(r"^[a-z0-9_]+:[^:]+_\d{2,3}$") else { assert false; return }
+    assert run_regex_find_zero_alloc(r3, "mod_1:tile_42")
+    assert run_regex_find_zero_alloc(r3, "mod_1:tile_123")
+    assert !run_regex_find_zero_alloc(r3, "mod_1:tile_4")
+    assert !run_regex_find_zero_alloc(r3, "mod_1:tile_1234")
+
+    let .Ok(r4) = regex_compile(r"(?i)GLASS") else { assert false; return }
+    assert run_regex_find_zero_alloc(r4, "minecraft:tinted_glass")
+
+    let .Ok(r5) = regex_compile(r"a{0,2}b+") else { assert false; return }
+    assert run_regex_find_zero_alloc(r5, "bbb")
+    assert run_regex_find_zero_alloc(r5, "aab")
+    assert !run_regex_find_zero_alloc(r5, "aaa")
+
+    let .Ok(r6) = regex_compile(r"a{2,}") else { assert false; return }
+    assert !run_regex_find_zero_alloc(r6, "a")
+    assert run_regex_find_zero_alloc(r6, "aa")
+    assert run_regex_find_zero_alloc(r6, "aaaaa")
+
+    let .Ok(r7) = regex_compile(r"minecraft:.*?_ore") else { assert false; return }
+    assert run_regex_find_zero_alloc(r7, "minecraft:deepslate_iron_ore")
+
+    let .Ok(r8) = regex_compile(r"\w+\.\w+") else { assert false; return }
+    assert run_regex_find_zero_alloc(r8, "foo.bar")
+    assert !run_regex_find_zero_alloc(r8, "fooXbar")
+
+    // Classic catastrophic-backtracking ReDoS pattern completes instantaneously in O(N*M).
+    let .Ok(redos) = regex_compile(r"^(a+)+b$") else { assert false; return }
+    assert !run_regex_find_zero_alloc(redos, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert run_regex_find_zero_alloc(redos, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")
+
+    // Invalid regexes fail cleanly.
+    assert regex_validate("(") == .Some(.UnmatchedParen)
+    assert regex_validate(")") == .Some(.UnmatchedParen)
+    assert regex_validate("[abc") == .Some(.InvalidClass)
+    assert regex_validate("[z-a]") == .Some(.InvalidClass)
+    assert regex_validate(r"abc\") == .Some(.InvalidEscape)
+    assert regex_validate("*abc") == .Some(.InvalidQuantifier)
+    assert regex_validate("a{5,2}") == .Some(.InvalidQuantifier)
+    assert regex_validate("a**") == .Some(.InvalidQuantifier)
+    assert regex_validate("^*") == .Some(.InvalidQuantifier)
+    assert regex_validate("(?=a)") == .Some(.UnsupportedGroup)
+    assert regex_validate("a{100}") == .Some(.TooComplex)
+}
+
+test "collision_predicates_2641_classes_and_custom_whitelist" {
+    let c: Config = Config.defaults()
+    c.ignore_all = false
+    c.ignore_transparent = true
+    c.ignore_openable = true
+    c.ignore_custom = true
+    c.whitelist_ids.push("stone")
+    c.whitelist_patterns.push(r"_wool$")
+    c.whitelist_patterns.push("[broken")
+    let f: CollisionFilter = CollisionFilter.from_config(c)
+    assert f.invalid_pattern_count == 1u32
+
+    // TransparentBlock, IronBarsBlock, BarrierBlock + 26.4.1 subclasses + MarrowPaneBlock.
+    assert filter_ignores_block(f, "minecraft:glass", "TransparentBlock", true)
+    assert filter_ignores_block(f, "minecraft:red_stained_glass", "StainedGlassBlock", true)
+    assert filter_ignores_block(f, "minecraft:tinted_glass", "TintedGlassBlock", true)
+    assert filter_ignores_block(f, "minecraft:copper_grate", "WeatheringCopperGrateBlock", true)
+    assert filter_ignores_block(f, "minecraft:waxed_copper_grate", "WaterloggedTransparentBlock", true)
+    assert filter_ignores_block(f, "minecraft:iron_bars", "IronBarsBlock", true)
+    assert filter_ignores_block(f, "minecraft:copper_bars", "WeatheringCopperBarsBlock", true)
+    assert filter_ignores_block(f, "minecraft:white_stained_glass_pane", "StainedGlassPaneBlock", true)
+    assert filter_ignores_block(f, "mod:pane", "MarrowPaneBlock", true)
+    assert filter_ignores_block(f, "minecraft:barrier", "BarrierBlock", true)
+
+    // DoorBlock, TrapDoorBlock, FenceGateBlock + 26.4.1 subclasses + Marrow bases.
+    assert filter_ignores_block(f, "minecraft:oak_door", "DoorBlock", true)
+    assert filter_ignores_block(f, "minecraft:copper_door", "WeatheringCopperDoorBlock", true)
+    assert filter_ignores_block(f, "mod:door", "MarrowDoorBlock", true)
+    assert filter_ignores_block(f, "minecraft:oak_trapdoor", "TrapDoorBlock", true)
+    assert filter_ignores_block(f, "minecraft:copper_trapdoor", "WeatheringCopperTrapDoorBlock", true)
+    assert filter_ignores_block(f, "mod:trapdoor", "MarrowTrapDoorBlock", true)
+    assert filter_ignores_block(f, "minecraft:oak_fence_gate", "FenceGateBlock", true)
+    assert filter_ignores_block(f, "mod:gate", "MarrowFenceGateBlock", true)
+
+    // Custom ID (auto-prefixed minecraft:) and regex.
+    assert filter_ignores_block(f, "minecraft:stone", "Block", true)
+    assert filter_ignores_block(f, "minecraft:blue_wool", "Block", true)
+    assert !filter_ignores_block(f, "minecraft:dirt", "Block", true)
+    assert !filter_ignores_block(f, "minecraft:oak_fence", "FenceBlock", true)
+
+    // ignore_all bypass vs respect_ignore_all = false (alwaysCheck).
+    let c2: Config = Config.defaults()
+    let f2: CollisionFilter = CollisionFilter.from_config(c2)
+    assert filter_ignores_block(f2, "minecraft:obsidian", "Block", true)
+    assert !filter_ignores_block(f2, "minecraft:obsidian", "Block", false)
+
+    assert strip_block_state_props("minecraft:oak_door[facing=north,open=true]") == "minecraft:oak_door"
+    assert strip_block_state_props("minecraft:stone") == "minecraft:stone"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_pure_zero_alloc(mut cam: FreeCameraState, inp: CameraInput, mode: FlightMode, hs: f64, vs: f64, boxes: [Aabb]) -> MoveResult {
+    step_camera_pure(mut cam, inp, mode, hs, vs, false, boxes)
+}
+
+test "camera_default_and_creative_flight_physics_and_zero_alloc" {
+    let empty: [Aabb; 0] = []
+    let cam: FreeCameraState = FreeCameraState.new()
+    cam.apply_position(position_from_player(0.0f64, 64.0f64, 0.0f64, 1.62f64, 0.0f32, 0.0f32))
+    // Eye height preserved (64 + 1.62 = 65.62, swimming feet = 65.22).
+    assert near_f64(cam.pos.y, 65.22f64, 1.0e-9f64)
+    let (_ex, ey, _ez, _eyaw, _ep): (f64, f64, f64, f32, f32) = interpolated_eye_pose(cam, 1.0f32)
+    assert near_f64(ey, 65.62f64, 1.0e-9f64)
+
+    // Default mode: yaw=0 -> forward is +Z, right is -X.
+    let fwd: CameraInput = camera_input_empty()
+    fwd.forward = true
+    let _m1: MoveResult = step_pure_zero_alloc(mut cam, fwd, .Default, 2.0f64, 1.5f64, empty)
+    assert near_f64(cam.pos.x, 0.0f64, 1.0e-9f64)
+    assert near_f64(cam.pos.z, 2.0f64, 1.0e-9f64)
+
+    // Interpolation at partial_tick = 0.25.
+    let (_ix, _iy, iz, _, _): (f64, f64, f64, f32, f32) = interpolated_eye_pose(cam, 0.25f32)
+    assert near_f64(iz, 0.5f64, 1.0e-9f64)
+
+    // Release keys -> zero drift immediately in Default mode.
+    let _m2: MoveResult = step_pure_zero_alloc(mut cam, camera_input_empty(), .Default, 2.0f64, 1.5f64, empty)
+    assert near_f64(cam.pos.z, 2.0f64, 1.0e-9f64)
+    assert near_f64(cam.vz, 0.0f64, 1.0e-9f64)
+
+    // Diagonal movement normalized by sin(45 deg) + vertical jump/sneak.
+    let diag: CameraInput = camera_input_empty()
+    diag.forward = true
+    diag.right = true
+    diag.jump = true
+    let (dvx, dvy, dvz): (f64, f64, f64) = compute_default_velocity(0.0f32, diag, false, 1.0f64, 3.0f64)
+    assert near_f64(dvx, -DIAGONAL_MULTIPLIER, 1.0e-9f64)
+    assert near_f64(dvz, DIAGONAL_MULTIPLIER, 1.0e-9f64)
+    assert near_f64(dvy, 3.0f64, 1.0e-9f64)
+    // Sprint multiplies horizontal speed by 1.5 in Default mode.
+    let (svx, _svy, svz): (f64, f64, f64) = compute_default_velocity(0.0f32, fwd, true, 2.0f64, 1.0f64)
+    assert near_f64(svx, 0.0f64, 1.0e-9f64)
+    assert near_f64(svz, 3.0f64, 1.0e-9f64)
+
+    // Creative mode: accelerates, drifts with 0.91 XZ / 0.6 Y drag, and settles to 0.
+    let cc: FreeCameraState = FreeCameraState.new()
+    cc.apply_position(freecam_pos_zero())
+    let up_fwd: CameraInput = camera_input_empty()
+    up_fwd.forward = true
+    up_fwd.jump = true
+    let _c1: MoveResult = step_pure_zero_alloc(mut cc, up_fwd, .Creative, 1.0f64, 1.0f64, empty)
+    // First tick: accel = 0.1 * 0.98 = 0.098, vy = 0.1 * 3 = 0.3, then drag.
+    assert near_f64(cc.pos.z, 0.098f64, 1.0e-5f64)
+    assert near_f64(cc.pos.y, 0.3f64, 1.0e-9f64)
+    assert near_f64(cc.vz, 0.098f64 * CREATIVE_AIR_DRAG_XZ, 1.0e-5f64)
+    assert near_f64(cc.vy, 0.3f64 * 0.6f64, 1.0e-9f64)
+    let z_before: f64 = cc.pos.z
+    let _c2: MoveResult = step_pure_zero_alloc(mut cc, camera_input_empty(), .Creative, 1.0f64, 1.0f64, empty)
+    assert cc.pos.z > z_before // drifts on release
+    let t: u32 = 0u32
+    while t < 80u32 {
+        let _ct: MoveResult = step_pure_zero_alloc(mut cc, camera_input_empty(), .Creative, 1.0f64, 1.0f64, empty)
+        t += 1u32
+    }
+    assert cc.vz == 0.0f64 && cc.vy == 0.0f64
+
+    // Creative sprint doubles horizontal acceleration, and jump+sneak together cancel.
+    let both: CameraInput = camera_input_empty()
+    both.jump = true; both.sneak = true
+    let _cb: MoveResult = step_pure_zero_alloc(mut cc, both, .Creative, 1.0f64, 2.0f64, empty)
+    assert cc.vy == 0.0f64
+
+    // Entity.turn scaling & pitch clamp & hand bob smoothing.
+    cc.apply_position(freecam_pos_zero())
+    cc.apply_entity_turn(100.0f64, 1000.0f64)
+    assert near_f32(cc.pos.yaw, 15.0f32, 1.0e-4f32)
+    assert near_f32(cc.pos.pitch, 90.0f32, 1.0e-4f32)
+    let _cb2: MoveResult = step_pure_zero_alloc(mut cc, camera_input_empty(), .Default, 1.0f64, 1.0f64, empty)
+    assert near_f32(cc.x_bob, 45.0f32, 1.0e-4f32)
+    assert near_f32(cc.y_bob, 7.5f32, 1.0e-4f32)
+    let (bx, by): (f32, f32) = interpolated_hand_bob(cc, 0.5f32)
+    assert near_f32(bx, 22.5f32, 1.0e-4f32)
+    assert near_f32(by, 3.75f32, 1.0e-4f32)
+
+    // Negative chunk coordinates floor accurately.
+    let (cx, cz): (i32, i32) = chunk_pos_of(FreecamPosition { x: -0.5f64, y: 64.0f64, z: -16.1f64, yaw: 0.0f32, pitch: 0.0f32 })
+    assert cx == -1i32 && cz == -2i32
+}
+
+test "camera_perspectives_and_collision_stop" {
+    let empty: [Aabb; 0] = []
+    let base: FreecamPosition = FreecamPosition { x: 0.5f64, y: 65.0f64, z: 0.5f64, yaw: 0.0f32, pitch: 0.0f32 }
+
+    let c1: FreeCameraState = FreeCameraState.new()
+    c1.apply_position(base)
+    apply_perspective_pure(mut c1, .Inside, false, empty)
+    assert near_f64(c1.pos.z, 0.5f64, 1.0e-9f64)
+
+    c1.apply_position(base)
+    apply_perspective_pure(mut c1, .FirstPerson, false, empty)
+    assert near_f64(c1.pos.z, 0.9f64, 1.0e-9f64)
+
+    c1.apply_position(base)
+    apply_perspective_pure(mut c1, .ThirdPerson, false, empty)
+    assert near_f64(c1.pos.z, -3.5f64, 1.0e-9f64)
+
+    c1.apply_position(FreecamPosition { x: 0.5f64, y: 65.0f64, z: 0.5f64, yaw: 0.0f32, pitch: 20.0f32 })
+    apply_perspective_pure(mut c1, .ThirdPersonMirror, false, empty)
+    assert near_f32(c1.pos.yaw, 180.0f32, 1.0e-4f32)
+    assert near_f32(c1.pos.pitch, -20.0f32, 1.0e-4f32)
+    assert c1.pos.z > 3.0f64 && c1.pos.y < 65.0f64
+
+    // Wall behind player at z in [-2, -1]: ThirdPerson stops before camera AABB (min_z = z - 0.3) enters -1.0.
+    let wall: [Aabb; 1] = [Aabb { min_x: -5.0f64, min_y: 60.0f64, min_z: -2.0f64, max_x: 5.0f64, max_y: 70.0f64, max_z: -1.0f64 }]
+    c1.apply_position(base)
+    apply_perspective_pure(mut c1, .ThirdPerson, true, wall)
+    assert c1.pos.z >= -0.7f64 - 1.0e-6f64 && c1.pos.z <= -0.6f64 + 1.0e-6f64
+    assert !aabb_intersects(aabb_deflate(camera_aabb(c1.pos.x, c1.pos.y, c1.pos.z), COLLISION_EPS), wall[0u64])
+}
+
+test "collision_swept_aabb_randomized_no_penetration" {
+    // 200 randomized moves inside a sealed 10x10x10 room with an interior pillar: never penetrates!
+    let room: [Aabb; 7] = [
+        Aabb { min_x: -1.0f64, min_y: -1.0f64, min_z: -1.0f64, max_x: 11.0f64, max_y: 0.0f64, max_z: 11.0f64 },
+        Aabb { min_x: -1.0f64, min_y: 10.0f64, min_z: -1.0f64, max_x: 11.0f64, max_y: 11.0f64, max_z: 11.0f64 },
+        Aabb { min_x: -1.0f64, min_y: 0.0f64, min_z: -1.0f64, max_x: 0.0f64, max_y: 10.0f64, max_z: 11.0f64 },
+        Aabb { min_x: 10.0f64, min_y: 0.0f64, min_z: -1.0f64, max_x: 11.0f64, max_y: 10.0f64, max_z: 11.0f64 },
+        Aabb { min_x: 0.0f64, min_y: 0.0f64, min_z: -1.0f64, max_x: 10.0f64, max_y: 10.0f64, max_z: 0.0f64 },
+        Aabb { min_x: 0.0f64, min_y: 0.0f64, min_z: 10.0f64, max_x: 10.0f64, max_y: 10.0f64, max_z: 11.0f64 },
+        Aabb { min_x: 4.0f64, min_y: 2.0f64, min_z: 4.0f64, max_x: 6.0f64, max_y: 8.0f64, max_z: 6.0f64 },
+    ]
+    let cur: Aabb = camera_aabb(2.0f64, 2.0f64, 2.0f64)
+    let seed: u64 = 0x4652_4545_4341_4D31u64
+    let i: u32 = 0u32
+    while i < 200u32 {
+        let rx: f64 = ((xorshift64(mut seed) & 0xFFFFu64).to_f64() / 32767.5f64 - 1.0f64) * 3.0f64
+        let ry: f64 = ((xorshift64(mut seed) & 0xFFFFu64).to_f64() / 32767.5f64 - 1.0f64) * 3.0f64
+        let rz: f64 = ((xorshift64(mut seed) & 0xFFFFu64).to_f64() / 32767.5f64 - 1.0f64) * 3.0f64
+        let mr: MoveResult = collide_aabb_against_boxes(cur, rx, ry, rz, room)
+        cur = aabb_offset(cur, mr.dx, mr.dy, mr.dz)
+        assert !aabb_intersects_any(aabb_deflate(cur, 1.0e-6f64), room)
+        assert cur.min_x >= -1.0e-6f64 && cur.max_x <= 10.0f64 + 1.0e-6f64
+        assert cur.min_y >= -1.0e-6f64 && cur.max_y <= 10.0f64 + 1.0e-6f64
+        assert cur.min_z >= -1.0e-6f64 && cur.max_z <= 10.0f64 + 1.0e-6f64
+        i += 1u32
+    }
+}
+
+test "combo_key_tap_hold_timeout_combo_suppression_and_same_tick_dedup" {
+    let ck: ComboKeyState = ComboKeyState.new(MAX_COMBO_HOLD_TICKS)
+    // Short hold (3 ticks) -> fires once on release.
+    assert ck.tick(true, true, false) == 0u32
+    assert ck.tick(true, false, false) == 0u32
+    assert ck.tick(true, false, false) == 0u32
+    assert ck.tick(false, false, false) == 1u32
+    assert ck.tick(false, false, false) == 0u32
+
+    // Long hold (>= 10 ticks) -> does NOT fire on release.
+    assert ck.tick(true, true, false) == 0u32
+    let t: u32 = 0u32
+    while t < 10u32 {
+        assert ck.tick(true, false, false) == 0u32
+        t += 1u32
+    }
+    assert ck.tick(false, false, false) == 0u32
+
+    // Hold + combo used -> does NOT fire on release.
+    assert ck.tick(true, true, false) == 0u32
+    assert ck.tick(true, false, true) == 0u32
+    assert ck.tick(false, false, false) == 0u32
+
+    // Fast same-tick press+release via on_input + keybind_just_pressed -> fires ONCE, not twice!
+    assert ck.tick(false, false, false) == 0u32
+    ck.set_down(true)
+    ck.set_down(false)
+    assert ck.tick(false, true, false) == 1u32
+
+    // Fast same-tick press+release via keybind_just_pressed alone -> fires ONCE.
+    assert ck.tick(false, true, false) == 1u32
+}
+
+test "controller_toggle_tripods_player_control_outline_damage_and_restrictions" {
+    let cfg: Config = Config.defaults()
+    let c: FreecamController = FreecamController.new()
+    let empty: [Aabb; 0] = []
+    let snap: PlayerSnapshot = make_snap(10.0f64, 64.0f64, 20.0f64, 90.0f32, 0.0f32)
+    snap.camera_type = marrow.CAMERA_TYPE_THIRD_PERSON_BACK
+    snap.sneaking = true
+    let init_p: FreecamPosition = compute_player_initial_pos_pure(cfg, snap, empty)
+
+    // Enable standard freecam.
+    assert ctrl_toggle_with_pos(mut c, cfg, snap, "", init_p)
+    assert c.is_enabled() && c.freecam_enabled && !c.tripod_enabled
+    assert c.remembered_f5 == marrow.CAMERA_TYPE_THIRD_PERSON_BACK
+    assert c.saved_player_sneak
+    let i1: HostCameraIntent = compute_host_intent(c, cfg)
+    assert i1.active && i1.hand_hidden && i1.block_outline_hidden && i1.show_player && !i1.outline_player
+    assert i1.capture_movement && i1.keep_sneak && i1.capture_look && i1.block_interact && i1.pick_from_camera
+    assert i1.hide_submersion_fog && i1.hide_in_block_overlay && i1.hide_texture_overlay && !i1.full_bright
+
+    // Switch control to player and toggle outline.
+    ctrl_switch_controls(mut c, false)
+    ctrl_toggle_outline(mut c)
+    let i2: HostCameraIntent = compute_host_intent(c, cfg)
+    assert !i2.capture_movement && !i2.capture_look && !i2.block_interact && !i2.block_outline_hidden
+    assert !i2.pick_from_camera && i2.outline_player
+    // Return control to camera with sneaking=false -> updates saved_player_sneak.
+    ctrl_switch_controls(mut c, false)
+    assert !c.saved_player_sneak
+
+    // Switch directly from standard freecam to tripod #1, move it, switch to #2, return to #1.
+    assert ctrl_toggle_tripod_with_pos(mut c, cfg, snap, "", 1u8, false, init_p)
+    assert !c.freecam_enabled && c.tripod_enabled && c.active_tripod == 1u8
+    c.camera.pos.x = 50.0f64
+    assert ctrl_toggle_tripod_with_pos(mut c, cfg, snap, "", 2u8, false, init_p)
+    assert c.active_tripod == 2u8
+    assert c.remembered_f5 == marrow.CAMERA_TYPE_THIRD_PERSON_BACK
+    assert near_f64(c.camera.pos.x, 10.0f64, 1.0e-9f64)
+    assert ctrl_toggle_tripod_with_pos(mut c, cfg, snap, "", 1u8, true, init_p)
+    assert near_f64(c.camera.pos.x, 50.0f64, 1.0e-9f64)
+
+    // Unloaded chunk resets saved tripod on reopen.
+    assert ctrl_toggle_tripod_with_pos(mut c, cfg, snap, "", 1u8, true, init_p) // close #1
+    assert !c.is_enabled() && c.remembered_f5 == REMEMBERED_F5_NONE
+    assert ctrl_toggle_tripod_with_pos(mut c, cfg, snap, "", 1u8, false, init_p) // reopen with unloaded chunk
+    assert near_f64(c.camera.pos.x, 10.0f64, 1.0e-9f64)
+
+    // Reset active tripod moves to player; reset inactive clears slot.
+    c.camera.pos.x = 77.0f64
+    assert ctrl_reset_tripod_with_pos(mut c, cfg, snap.dim_key, 1u8, init_p)
+    assert near_f64(c.camera.pos.x, 10.0f64, 1.0e-9f64)
+    assert ctrl_reset_tripod_with_pos(mut c, cfg, snap.dim_key, 2u8, init_p)
+    assert c.tripods.get(snap.dim_key, 2u8).is_none()
+
+    // Per-dimension isolation: dimension 2 has no slot #1.
+    let dim2_key: u64 = tripod_dim_key(202u64, 0u64, -1i32)
+    ctrl_on_respawn(mut c, cfg, snap.dim_key)
+    assert !c.is_enabled()
+    assert c.tripods.get(snap.dim_key, 1u8).is_some()
+    assert c.tripods.get(dim2_key, 1u8).is_none()
+
+    // disableOnDamage: ignores creative, triggers in survival on health drop.
+    assert ctrl_toggle_with_pos(mut c, cfg, snap, "", init_p)
+    ctrl_observe_vitals(mut c, cfg, 20.0f32, marrow.GAME_MODE_CREATIVE, false)
+    ctrl_observe_vitals(mut c, cfg, 10.0f32, marrow.GAME_MODE_CREATIVE, false)
+    ctrl_pre_tick(mut c, cfg, snap.dim_key, "")
+    assert c.is_enabled()
+    ctrl_observe_vitals(mut c, cfg, 8.0f32, marrow.GAME_MODE_SURVIVAL, false)
+    ctrl_pre_tick(mut c, cfg, snap.dim_key, "")
+    assert !c.is_enabled()
+
+    // Server restriction: blocks enable AND force-disables if newly blacklisted while active.
+    assert ctrl_toggle_with_pos(mut c, cfg, snap, "play.srv.test", init_p)
+    assert c.is_enabled()
+    cfg.server_mode = .Blacklist
+    cfg.server_blacklist.push("play.srv.test")
+    ctrl_pre_tick(mut c, cfg, snap.dim_key, "play.srv.test")
+    assert !c.is_enabled()
+    assert !ctrl_toggle_with_pos(mut c, cfg, snap, "play.srv.test", init_p)
+    assert !c.is_enabled()
+
+    // Disconnect clears all tripods.
+    ctrl_on_disconnect(mut c, cfg, snap.dim_key)
+    assert c.tripods.count_saved() == 0u32
+}
+
+test "parse_client_command_variants" {
+    assert parse_client_command("/freecam") == .OpenConfig
+    assert parse_client_command("freecam config") == .OpenConfig
+    assert parse_client_command("  /freecam   toggle ") == .Toggle
+    assert parse_client_command("freecam status") == .Status
+    assert parse_client_command("freecam reload") == .Reload
+    assert parse_client_command("freecam reset") == .Reset
+    assert parse_client_command("freecam bogus") == .Help
+    assert parse_client_command("freecam2") == .Ignore
+    assert parse_client_command("/gamemode creative") == .Ignore
+}

@@ -1,0 +1,576 @@
+namespace freecam
+
+// Block collision predicates and swept AABB solver matching upstream
+// `CollisionPredicate`, `CollisionPredicates`, `BlockStateBaseMixin`, and
+// vanilla Minecraft `26.4.1` `Entity.collideBoundingBox` (Y, then larger of
+// X/Z, then remaining axis).
+//
+// Class names below were verified against all 388 `net.minecraft.world.level.block.*`
+// classes in `minecraft-26.4.1-client.jar` plus `MarrowBlockBases.java`.
+
+/// Epsilon used by vanilla `Shapes.collide` / `wouldNotSuffocateAtTargetPose`.
+pub const COLLISION_EPS: f64 = 1.0e-7f64
+/// Maximum single-step movement distance before substepping to prevent tunneling.
+pub const MAX_COLLISION_SUBSTEP: f64 = 0.5f64
+/// Maximum substeps per tick (bounds work even at `speed = 10.0 * 1.5 = 15.0`).
+pub const MAX_COLLISION_SUBSTEPS: u32 = 40u32
+/// Maximum block collision boxes gathered for one substep query.
+pub const MAX_SUBSTEP_BOXES: u64 = 256u64
+/// Direct-mapped per-`state_id` ignore-predicate cache slot count (power of 2).
+pub const IGNORE_CACHE_SLOTS: u64 = 256u64
+
+/// Axis-aligned bounding box in world coordinates.
+@derive(Copy, Eq)
+pub struct Aabb {
+    /// Minimum X coordinate.
+    pub min_x: f64
+    /// Minimum Y coordinate.
+    pub min_y: f64
+    /// Minimum Z coordinate.
+    pub min_z: f64
+    /// Maximum X coordinate.
+    pub max_x: f64
+    /// Maximum Y coordinate.
+    pub max_y: f64
+    /// Maximum Z coordinate.
+    pub max_z: f64
+}
+
+/// Returns a zero-volume `Aabb` at the origin.
+@budget(max_heap_allocs: 0)
+pub fn aabb_zero() -> Aabb {
+    Aabb { min_x: 0.0f64, min_y: 0.0f64, min_z: 0.0f64, max_x: 0.0f64, max_y: 0.0f64, max_z: 0.0f64 }
+}
+
+/// Returns `a` shifted by `(dx, dy, dz)`.
+@budget(max_heap_allocs: 0)
+pub fn aabb_offset(a: Aabb, dx: f64, dy: f64, dz: f64) -> Aabb {
+    Aabb {
+        min_x: a.min_x + dx, min_y: a.min_y + dy, min_z: a.min_z + dz,
+        max_x: a.max_x + dx, max_y: a.max_y + dy, max_z: a.max_z + dz,
+    }
+}
+
+/// Returns `a` shrunk by `eps` on every face.
+@budget(max_heap_allocs: 0)
+pub fn aabb_deflate(a: Aabb, eps: f64) -> Aabb {
+    Aabb {
+        min_x: a.min_x + eps, min_y: a.min_y + eps, min_z: a.min_z + eps,
+        max_x: a.max_x - eps, max_y: a.max_y - eps, max_z: a.max_z - eps,
+    }
+}
+
+/// Returns `true` when `a` and `b` strictly overlap (vanilla `AABB.intersects`).
+@budget(max_heap_allocs: 0)
+pub fn aabb_intersects(a: Aabb, b: Aabb) -> bool {
+    a.min_x < b.max_x && a.max_x > b.min_x
+        && a.min_y < b.max_y && a.max_y > b.min_y
+        && a.min_z < b.max_z && a.max_z > b.min_z
+}
+
+/// Returns `true` when `a` strictly overlaps any box in `boxes`.
+@budget(max_heap_allocs: 0)
+pub fn aabb_intersects_any(a: Aabb, boxes: [Aabb]) -> bool {
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        if aabb_intersects(a, boxes[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` if `class_name` is a `26.4.1` instance of `TransparentBlock`,
+/// `IronBarsBlock`, or `BarrierBlock` (including `MarrowPaneBlock`).
+@budget(max_heap_allocs: 0)
+pub fn is_transparent_block_class(class_name: str) -> bool {
+    class_name == "TransparentBlock"
+        || class_name == "StainedGlassBlock"
+        || class_name == "TintedGlassBlock"
+        || class_name == "WaterloggedTransparentBlock"
+        || class_name == "WeatheringCopperGrateBlock"
+        || class_name == "IronBarsBlock"
+        || class_name == "StainedGlassPaneBlock"
+        || class_name == "WeatheringCopperBarsBlock"
+        || class_name == "MarrowPaneBlock"
+        || class_name == "BarrierBlock"
+}
+
+/// Returns `true` if `class_name` is a `26.4.1` instance of `DoorBlock`,
+/// `TrapDoorBlock`, or `FenceGateBlock` (including Marrow base subclasses).
+@budget(max_heap_allocs: 0)
+pub fn is_openable_block_class(class_name: str) -> bool {
+    class_name == "DoorBlock"
+        || class_name == "WeatheringCopperDoorBlock"
+        || class_name == "MarrowDoorBlock"
+        || class_name == "TrapDoorBlock"
+        || class_name == "WeatheringCopperTrapDoorBlock"
+        || class_name == "MarrowTrapDoorBlock"
+        || class_name == "FenceGateBlock"
+        || class_name == "MarrowFenceGateBlock"
+}
+
+/// Strips any trailing `[prop=val,...]` suffix from a `WorldRead.block_state_name` result.
+pub fn strip_block_state_props(state_name: str) -> str {
+    let idx_opt: Option<u64> = try { .Some(state_name.find("[")?) } catch { NotFound { .. } => .None }
+    if idx_opt is .Some(i) {
+        state_name[0u64..i].clone()
+    } else {
+        state_name.clone()
+    }
+}
+
+/// Precompiled `CollisionPredicate` built from `Config`.
+pub struct CollisionFilter {
+    /// `collision.ignoreAll`.
+    pub ignore_all: bool
+    /// `collision.ignoreTransparent`.
+    pub ignore_transparent: bool
+    /// `collision.ignoreOpenable`.
+    pub ignore_openable: bool
+    /// `collision.ignoreCustom`.
+    pub ignore_custom: bool
+    /// Normalized `namespace:path` block IDs from `collision.whitelist.ids`.
+    pub ids: Vec<str>
+    /// Valid compiled regular expressions from `collision.whitelist.patterns`.
+    pub patterns: Vec<CompiledRegex>
+    /// Count of invalid regex entries skipped during compilation.
+    pub invalid_pattern_count: u32
+}
+
+/// Builds a `CollisionFilter` from `cfg`, skipping malformed regexes safely.
+pub fn CollisionFilter.from_config(cfg: Config) -> CollisionFilter {
+    let ids: Vec<str> = Vec.new<str>()
+    let patterns: Vec<CompiledRegex> = Vec.new<CompiledRegex>()
+    let invalid: u32 = 0u32
+    let i: u64 = 0u64
+    while i < cfg.whitelist_ids.len() {
+        let norm: str = normalize_block_id(cfg.whitelist_ids[i])
+        if !norm.is_empty() {
+            ids.push(move norm)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < cfg.whitelist_patterns.len() {
+        match regex_compile(cfg.whitelist_patterns[j]) {
+            .Ok(re) => patterns.push(move re),
+            .Err(_) => { invalid += 1u32 },
+        }
+        j += 1u64
+    }
+    CollisionFilter {
+        ignore_all: cfg.ignore_all,
+        ignore_transparent: cfg.ignore_transparent,
+        ignore_openable: cfg.ignore_openable,
+        ignore_custom: cfg.ignore_custom,
+        ids: move ids,
+        patterns: move patterns,
+        invalid_pattern_count: invalid,
+    }
+}
+
+/// Returns `true` when `filter` ignores collision with a block having `block_id`
+/// (`"namespace:path"`) and Java simple class name `class_name`.
+/// When `respect_ignore_all` is `false` (used by `alwaysCheck` initial perspective),
+/// `ignore_all` does not bypass collision checks.
+@budget(max_heap_allocs: 0)
+pub fn filter_ignores_block(filter: CollisionFilter, block_id: str, class_name: str, respect_ignore_all: bool) -> bool {
+    if respect_ignore_all && filter.ignore_all {
+        return true
+    }
+    if filter.ignore_transparent && is_transparent_block_class(class_name) {
+        return true
+    }
+    if filter.ignore_openable && is_openable_block_class(class_name) {
+        return true
+    }
+    if filter.ignore_custom && !block_id.is_empty() {
+        let i: u64 = 0u64
+        while i < filter.ids.len() {
+            if filter.ids[i] == block_id {
+                return true
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < filter.patterns.len() {
+            if regex_find(filter.patterns[j], block_id) {
+                return true
+            }
+            j += 1u64
+        }
+    }
+    false
+}
+
+/// One entry in `BlockIgnoreCache`.
+@derive(Copy, Eq)
+pub struct IgnoreCacheEntry {
+    /// Cached `state_id` (`0xFFFF_FFFF` when empty).
+    pub state_id: u32
+    /// `1` when ignored by the non-`ignore_all` predicates, else `0`.
+    pub ignored: u8
+    /// `1` when valid for the current `generation`.
+    pub valid: u8
+    /// Cached `BlockFacts.first_box`.
+    pub first_box: u32
+    /// Cached `BlockFacts.box_count`.
+    pub box_count: u32
+}
+
+/// Fixed-size direct-mapped cache of `BlockFacts` collision box ranges and
+/// `CollisionFilter` decisions keyed by `state_id`.
+pub struct BlockIgnoreCache {
+    /// 256 direct-mapped cache slots.
+    pub entries: [IgnoreCacheEntry; 256]
+}
+
+priv fn empty_cache_entry() -> IgnoreCacheEntry {
+    IgnoreCacheEntry { state_id: marrow.BLOCK_UNLOADED, ignored: 0u8, valid: 0u8, first_box: 0u32, box_count: 0u32 }
+}
+
+/// Creates an empty `BlockIgnoreCache`.
+pub fn BlockIgnoreCache.new() -> BlockIgnoreCache {
+    BlockIgnoreCache { entries: [empty_cache_entry(); 256] }
+}
+
+/// Invalidates all cached entries (call on config change or world/dimension swap).
+@budget(max_heap_allocs: 0)
+pub fn BlockIgnoreCache.clear(mut c: BlockIgnoreCache) {
+    let i: u64 = 0u64
+    while i < IGNORE_CACHE_SLOTS {
+        c.entries[i].valid = 0u8
+        c.entries[i].state_id = marrow.BLOCK_UNLOADED
+        i += 1u64
+    }
+}
+
+/// Result of a swept AABB movement step.
+@derive(Copy, Eq)
+pub struct MoveResult {
+    /// Actual displacement X.
+    pub dx: f64
+    /// Actual displacement Y.
+    pub dy: f64
+    /// Actual displacement Z.
+    pub dz: f64
+    /// `true` when X was clipped by a collider.
+    pub hit_x: bool
+    /// `true` when Y was clipped by a collider.
+    pub hit_y: bool
+    /// `true` when Z was clipped by a collider.
+    pub hit_z: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clip_axis_x(moving: Aabb, boxes: [Aabb], dx: f64) -> f64 {
+    let out: f64 = dx
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        let b: Aabb = boxes[i]
+        if moving.max_y > b.min_y + COLLISION_EPS && moving.min_y < b.max_y - COLLISION_EPS
+            && moving.max_z > b.min_z + COLLISION_EPS && moving.min_z < b.max_z - COLLISION_EPS
+        {
+            if out > 0.0f64 && moving.max_x <= b.min_x + COLLISION_EPS {
+                let d: f64 = b.min_x - moving.max_x
+                if d < out { out = if d < 0.0f64 { 0.0f64 } else { d } }
+            } else if out < 0.0f64 && moving.min_x >= b.max_x - COLLISION_EPS {
+                let d: f64 = b.max_x - moving.min_x
+                if d > out { out = if d > 0.0f64 { 0.0f64 } else { d } }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clip_axis_y(moving: Aabb, boxes: [Aabb], dy: f64) -> f64 {
+    let out: f64 = dy
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        let b: Aabb = boxes[i]
+        if moving.max_x > b.min_x + COLLISION_EPS && moving.min_x < b.max_x - COLLISION_EPS
+            && moving.max_z > b.min_z + COLLISION_EPS && moving.min_z < b.max_z - COLLISION_EPS
+        {
+            if out > 0.0f64 && moving.max_y <= b.min_y + COLLISION_EPS {
+                let d: f64 = b.min_y - moving.max_y
+                if d < out { out = if d < 0.0f64 { 0.0f64 } else { d } }
+            } else if out < 0.0f64 && moving.min_y >= b.max_y - COLLISION_EPS {
+                let d: f64 = b.max_y - moving.min_y
+                if d > out { out = if d > 0.0f64 { 0.0f64 } else { d } }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clip_axis_z(moving: Aabb, boxes: [Aabb], dz: f64) -> f64 {
+    let out: f64 = dz
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        let b: Aabb = boxes[i]
+        if moving.max_x > b.min_x + COLLISION_EPS && moving.min_x < b.max_x - COLLISION_EPS
+            && moving.max_y > b.min_y + COLLISION_EPS && moving.min_y < b.max_y - COLLISION_EPS
+        {
+            if out > 0.0f64 && moving.max_z <= b.min_z + COLLISION_EPS {
+                let d: f64 = b.min_z - moving.max_z
+                if d < out { out = if d < 0.0f64 { 0.0f64 } else { d } }
+            } else if out < 0.0f64 && moving.min_z >= b.max_z - COLLISION_EPS {
+                let d: f64 = b.max_z - moving.min_z
+                if d > out { out = if d > 0.0f64 { 0.0f64 } else { d } }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Sweeps `start_box` by `(dx, dy, dz)` against `boxes` in vanilla `Entity.collideBoundingBox`
+/// axis order (Y first, then the larger of `|dx|`/`|dz|`, then the remaining axis).
+@budget(max_heap_allocs: 0)
+pub fn collide_aabb_against_boxes(start_box: Aabb, dx: f64, dy: f64, dz: f64, boxes: [Aabb]) -> MoveResult {
+    let cur: Aabb = start_box
+    let rx: f64 = dx
+    let ry: f64 = dy
+    let rz: f64 = dz
+    if ry != 0.0f64 {
+        ry = clip_axis_y(cur, boxes, ry)
+        if ry != 0.0f64 { cur = aabb_offset(cur, 0.0f64, ry, 0.0f64) }
+    }
+    let z_first: bool = std.f64.abs(rx) < std.f64.abs(rz)
+    if z_first && rz != 0.0f64 {
+        rz = clip_axis_z(cur, boxes, rz)
+        if rz != 0.0f64 { cur = aabb_offset(cur, 0.0f64, 0.0f64, rz) }
+    }
+    if rx != 0.0f64 {
+        rx = clip_axis_x(cur, boxes, rx)
+        if !z_first && rx != 0.0f64 { cur = aabb_offset(cur, rx, 0.0f64, 0.0f64) }
+    }
+    if !z_first && rz != 0.0f64 {
+        rz = clip_axis_z(cur, boxes, rz)
+    }
+    MoveResult {
+        dx: rx,
+        dy: ry,
+        dz: rz,
+        hit_x: std.f64.abs(rx - dx) > COLLISION_EPS,
+        hit_y: std.f64.abs(ry - dy) > COLLISION_EPS,
+        hit_z: std.f64.abs(rz - dz) > COLLISION_EPS,
+    }
+}
+
+/// Floors a finite `f64` coordinate to `i32`, clamped to safe Minecraft world bounds.
+@budget(max_heap_allocs: 0)
+pub fn floor_coord_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) { return 0i32 }
+    if v < -30_000_000.0f64 { return -30_000_000i32 }
+    if v > 30_000_000.0f64 { return 30_000_000i32 }
+    std.f64.floor(v).to_i32()
+}
+
+priv fn lookup_state_entry(
+    mut cache: BlockIgnoreCache,
+    filter: CollisionFilter,
+    state_id: u32,
+) -> IgnoreCacheEntry needs { marrow.WorldRead } {
+    let slot: u64 = (state_id & 255u32).to_u64()
+    let existing: IgnoreCacheEntry = cache.entries[slot]
+    if existing.valid != 0u8 && existing.state_id == state_id {
+        return existing
+    }
+    let q: [u32; 1] = [state_id]
+    let out_f: [marrow.BlockFacts; 1] = [marrow.BlockFacts { flags: 0u32, hardness: 0.0f32, first_box: 0u32, box_count: 0u32 }]
+    let got: u32 = marrow.WorldRead.block_facts(q, mut out_f)
+    if got == 0u32 || (out_f[0u64].flags & marrow.BLOCK_KNOWN) == 0u32 || out_f[0u64].box_count == 0u32 {
+        let e: IgnoreCacheEntry = IgnoreCacheEntry {
+            state_id, ignored: 1u8, valid: 1u8, first_box: 0u32, box_count: 0u32,
+        }
+        cache.entries[slot] = e
+        return e
+    }
+    let ignored: bool = false
+    if filter.ignore_transparent || filter.ignore_openable || filter.ignore_custom {
+        let cls_str: str = ""
+        if filter.ignore_transparent || filter.ignore_openable {
+            let cbuf: [u8; 128] = [0u8; 128]
+            let cn: i64 = marrow.WorldRead.block_class_name(state_id, mut cbuf)
+            if cn > 0i64 && cn <= 128i64 {
+                cls_str = try { std.text.from_utf8_slice(cbuf[0u64..cn.to_u64()])? } catch { std.Malformed { .. } => "" }
+            }
+        }
+        let id_str: str = ""
+        if filter.ignore_custom {
+            let nbuf: [u8; 256] = [0u8; 256]
+            let nn: i64 = marrow.WorldRead.block_state_name(state_id, mut nbuf)
+            if nn > 0i64 && nn <= 256i64 {
+                let full: str = try { std.text.from_utf8_slice(nbuf[0u64..nn.to_u64()])? } catch { std.Malformed { .. } => "" }
+                id_str = strip_block_state_props(full)
+            }
+        }
+        ignored = filter_ignores_block(filter, id_str, cls_str, false)
+    }
+    let e: IgnoreCacheEntry = IgnoreCacheEntry {
+        state_id,
+        ignored: if ignored { 1u8 } else { 0u8 },
+        valid: 1u8,
+        first_box: out_f[0u64].first_box,
+        box_count: out_f[0u64].box_count,
+    }
+    cache.entries[slot] = e
+    e
+}
+
+priv fn gather_world_boxes(
+    dim: i32,
+    query: Aabb,
+    filter: CollisionFilter,
+    mut cache: BlockIgnoreCache,
+    mut out: [Aabb; 256],
+) -> u64 needs { marrow.WorldRead } {
+    // Expand 1 block downward for 1.5-block-tall fences and walls.
+    let x0: i32 = floor_coord_i32(query.min_x - COLLISION_EPS)
+    let y0: i32 = floor_coord_i32(query.min_y - 1.0f64)
+    let z0: i32 = floor_coord_i32(query.min_z - COLLISION_EPS)
+    let x1: i32 = floor_coord_i32(query.max_x + COLLISION_EPS)
+    let y1: i32 = floor_coord_i32(query.max_y + COLLISION_EPS)
+    let z1: i32 = floor_coord_i32(query.max_z + COLLISION_EPS)
+    let count: u64 = 0u64
+    let fbuf: [f32; 96] = [0.0f32; 96] // up to 16 boxes per call
+    let by: i32 = y0
+    while by <= y1 && count < MAX_SUBSTEP_BOXES {
+        let bz: i32 = z0
+        while bz <= z1 && count < MAX_SUBSTEP_BOXES {
+            let bx: i32 = x0
+            while bx <= x1 && count < MAX_SUBSTEP_BOXES {
+                let sid: u32 = marrow.WorldRead.get_block(dim, bx, by, bz)
+                if sid != 0u32 && sid != marrow.BLOCK_UNLOADED {
+                    let ent: IgnoreCacheEntry = lookup_state_entry(mut cache, filter, sid)
+                    if ent.ignored == 0u8 && ent.box_count > 0u32 {
+                        let rem: u32 = ent.box_count
+                        let cur_first: u32 = ent.first_box
+                        while rem > 0u32 && count < MAX_SUBSTEP_BOXES {
+                            let want: u32 = if rem > 16u32 { 16u32 } else { rem }
+                            let got: u32 = marrow.WorldRead.block_boxes(cur_first, mut fbuf[0u64..(want.to_u64() * 6u64)])
+                            if got == 0u32 { break }
+                            let lim: u32 = if got < want { got } else { want }
+                            let k: u32 = 0u32
+                            let ox: f64 = bx.to_f64()
+                            let oy: f64 = by.to_f64()
+                            let oz: f64 = bz.to_f64()
+                            while k < lim && count < MAX_SUBSTEP_BOXES {
+                                let base: u64 = k.to_u64() * 6u64
+                                out[count] = Aabb {
+                                    min_x: ox + fbuf[base].to_f64(),
+                                    min_y: oy + fbuf[base + 1u64].to_f64(),
+                                    min_z: oz + fbuf[base + 2u64].to_f64(),
+                                    max_x: ox + fbuf[base + 3u64].to_f64(),
+                                    max_y: oy + fbuf[base + 4u64].to_f64(),
+                                    max_z: oz + fbuf[base + 5u64].to_f64(),
+                                }
+                                count += 1u64
+                                k += 1u32
+                            }
+                            cur_first += lim
+                            rem -= lim
+                        }
+                    }
+                }
+                bx += 1i32
+            }
+            bz += 1i32
+        }
+        by += 1i32
+    }
+    count
+}
+
+/// Returns `true` when `box_aabb` (deflated by `COLLISION_EPS`) does not intersect any
+/// non-ignored block collision shape in `dim` (matches `wouldNotSuffocateAtTargetPose`).
+/// When `respect_ignore_all` is `false`, `filter.ignore_all` is bypassed (`alwaysCheck`).
+pub fn is_aabb_clear_in_world(
+    dim: i32,
+    box_aabb: Aabb,
+    filter: CollisionFilter,
+    mut cache: BlockIgnoreCache,
+    respect_ignore_all: bool,
+) -> bool needs { marrow.WorldRead } {
+    if respect_ignore_all && filter.ignore_all {
+        return true
+    }
+    let shrunk: Aabb = aabb_deflate(box_aabb, COLLISION_EPS)
+    let boxes: [Aabb; 256] = [aabb_zero(); 256]
+    let n: u64 = gather_world_boxes(dim, shrunk, filter, mut cache, mut boxes)
+    !aabb_intersects_any(shrunk, boxes[0u64..n])
+}
+
+/// Sweeps `start_box` by `(dx, dy, dz)` against live `WorldRead` block collision shapes,
+/// substepping high-speed moves so the `0.6`-wide camera cannot tunnel through thin panes/doors.
+pub fn move_aabb_in_world(
+    dim: i32,
+    start_box: Aabb,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    filter: CollisionFilter,
+    mut cache: BlockIgnoreCache,
+) -> MoveResult needs { marrow.WorldRead } {
+    if filter.ignore_all || (dx == 0.0f64 && dy == 0.0f64 && dz == 0.0f64) {
+        return MoveResult { dx, dy, dz, hit_x: false, hit_y: false, hit_z: false }
+    }
+    let max_axis: f64 = std.f64.abs(dx)
+    if std.f64.abs(dy) > max_axis { max_axis = std.f64.abs(dy) }
+    if std.f64.abs(dz) > max_axis { max_axis = std.f64.abs(dz) }
+    let steps_f: f64 = std.f64.floor(max_axis / MAX_COLLISION_SUBSTEP) + 1.0f64
+    let steps: u32 = if steps_f > MAX_COLLISION_SUBSTEPS.to_f64() {
+        MAX_COLLISION_SUBSTEPS
+    } else if steps_f < 1.0f64 {
+        1u32
+    } else {
+        steps_f.to_u32()
+    }
+    let inv: f64 = 1.0f64 / steps.to_f64()
+    let sdx: f64 = dx * inv
+    let sdy: f64 = dy * inv
+    let sdz: f64 = dz * inv
+    let cur: Aabb = start_box
+    let tot_x: f64 = 0.0f64
+    let tot_y: f64 = 0.0f64
+    let tot_z: f64 = 0.0f64
+    let hx: bool = false
+    let hy: bool = false
+    let hz: bool = false
+    let boxes: [Aabb; 256] = [aabb_zero(); 256]
+    let i: u32 = 0u32
+    while i < steps {
+        let qx: f64 = if hx { 0.0f64 } else { sdx }
+        let qy: f64 = if hy { 0.0f64 } else { sdy }
+        let qz: f64 = if hz { 0.0f64 } else { sdz }
+        if qx == 0.0f64 && qy == 0.0f64 && qz == 0.0f64 {
+            break
+        }
+        let sweep: Aabb = Aabb {
+            min_x: if qx < 0.0f64 { cur.min_x + qx } else { cur.min_x },
+            min_y: if qy < 0.0f64 { cur.min_y + qy } else { cur.min_y },
+            min_z: if qz < 0.0f64 { cur.min_z + qz } else { cur.min_z },
+            max_x: if qx > 0.0f64 { cur.max_x + qx } else { cur.max_x },
+            max_y: if qy > 0.0f64 { cur.max_y + qy } else { cur.max_y },
+            max_z: if qz > 0.0f64 { cur.max_z + qz } else { cur.max_z },
+        }
+        let n: u64 = gather_world_boxes(dim, sweep, filter, mut cache, mut boxes)
+        let mr: MoveResult = collide_aabb_against_boxes(cur, qx, qy, qz, boxes[0u64..n])
+        cur = aabb_offset(cur, mr.dx, mr.dy, mr.dz)
+        tot_x += mr.dx
+        tot_y += mr.dy
+        tot_z += mr.dz
+        if mr.hit_x { hx = true }
+        if mr.hit_y { hy = true }
+        if mr.hit_z { hz = true }
+        i += 1u32
+    }
+    MoveResult { dx: tot_x, dy: tot_y, dz: tot_z, hit_x: hx, hit_y: hy, hit_z: hz }
+}

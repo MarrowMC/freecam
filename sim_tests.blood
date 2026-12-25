@@ -1,0 +1,409 @@
+namespace freecam
+
+// `marrow.SimHost` end-to-end integration tests covering every hook, `.bcfg`
+// persistence & corrupt-input recovery, `SCREEN_EVENT_OPEN_CONFIG`, 7-category
+// `kit_vanilla` config screen at 720p and 3440x1440, inline keybind capture &
+// `InputWrite` commit, `F4` + hotbar `1..9` tripod combo cancellation,
+// `WorldRead` block collision predicates, `disableOnDamage`, `Ui.server_address`
+// restrictions, dimension swap, disconnect, and clean shutdown.
+
+priv fn make_vitals(health: f32, mode: u8, flags: u32) -> marrow.PlayerVitals {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = health
+    v.max_health = 20.0f32
+    v.food = 20u32
+    v.game_mode = mode
+    v.flags = flags
+    v
+}
+
+priv fn make_sim_kb(name: str, def_hash: u64, key_code: i32, key_lbl: str, is_mod: bool) -> marrow.SimKeybindEntry {
+    let info: marrow.KeybindInfo = marrow.keybind_info_empty()
+    info.id_hash = prim.id_hash_full(name)
+    info.category_hash = prim.id_hash_full(KEYBIND_CATEGORY_KEY)
+    info.key_type = marrow.KEY_TYPE_KEYBOARD
+    info.default_key_type = marrow.KEY_TYPE_KEYBOARD
+    info.key_code = key_code
+    info.default_key_code = key_code
+    info.context = if is_mod { marrow.KEYBIND_CTX_INGAME } else { marrow.KEYBIND_CTX_UNIVERSAL }
+    info.flags = marrow.KEYBIND_FLAG_DEFAULT
+        | (if key_code == 0i32 { marrow.KEYBIND_FLAG_UNBOUND } else { 0u32 })
+        | (if is_mod { marrow.KEYBIND_FLAG_MOD } else { 0u32 })
+    marrow.SimKeybindEntry {
+        info,
+        def_id_hash: def_hash,
+        name_key: name.clone(),
+        display_name: name.clone(),
+        category_key: KEYBIND_CATEGORY_KEY.clone(),
+        category_label: "Freecam",
+        key_name: key_lbl.clone(),
+        key_label: key_lbl.clone(),
+        default_key_name: key_lbl.clone(),
+        default_key_label: key_lbl.clone(),
+    }
+}
+
+priv fn seed_sim_keybinds(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let entries: Vec<marrow.SimKeybindEntry> = Vec.new<marrow.SimKeybindEntry>()
+    entries.push(make_sim_kb(KB_NAME_TOGGLE, keybind_def_hash(KB_IDX_TOGGLE), DEFAULT_TOGGLE_KEY_SDL, "F4", true))
+    entries.push(make_sim_kb(KB_NAME_CONTROL_PLAYER, keybind_def_hash(KB_IDX_CONTROL_PLAYER), 0i32, "Not Bound", true))
+    entries.push(make_sim_kb(KB_NAME_TRIPOD_RESET, keybind_def_hash(KB_IDX_TRIPOD_RESET), 0i32, "Not Bound", true))
+    entries.push(make_sim_kb(KB_NAME_CONFIG_GUI, keybind_def_hash(KB_IDX_CONFIG_GUI), 0i32, "Not Bound", true))
+    entries.push(make_sim_kb(KB_NAME_OUTLINE_TOGGLE, keybind_def_hash(KB_IDX_OUTLINE_TOGGLE), 0i32, "Not Bound", true))
+    let h: u32 = 1u32
+    while h <= 9u32 {
+        let nm: str = "key.hotbar.${h}"
+        let lbl: str = "${h}"
+        entries.push(make_sim_kb(nm, 0u64, SDL_KEY_1 + (h - 1u32).to_i32(), lbl, false))
+        h += 1u32
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_keybinds(mut s, move entries)
+    })
+}
+
+priv fn raw_key(action: u8, glfw: i32, sdl: i32) -> marrow.RawInputEvent {
+    marrow.RawInputEvent {
+        kind: marrow.RAW_INPUT_KEY,
+        action,
+        mods: 0u8,
+        flags: 0u8,
+        code: glfw,
+        native_code: sdl,
+    }
+}
+
+priv fn read_gpu_flags(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> (bool, bool, bool, marrow.Vec3d) {
+    std.sync.Shared.with_mutex<marrow.SimState, (bool, bool, bool, marrow.Vec3d)>(sim, |mut s: marrow.SimState| {
+        (s.camera_active, s.hand_hidden, s.block_outline_hidden, s.camera_pos)
+    })
+}
+
+priv fn send_cmd(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, text: str) -> bool {
+    marrow.sim_set_command_text(sim, text)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.event_cancelled = false
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| {
+        s.event_cancelled
+    })
+}
+
+test "sim_bcfg_roundtrip_corrupt_recovery_and_open_config_over_title" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+    seed_sim_keybinds(sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+    })
+
+    // Corrupt .bcfg values before init -> cleanly recovered to defaults/clamped bounds.
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set(CFG_FLIGHT_MODE, "INVALID")
+        marrow.Save.cfg_set(CFG_HORIZONTAL_SPEED, "NaN")
+        marrow.Save.cfg_set(CFG_VERTICAL_SPEED, "999.0")
+        marrow.Save.cfg_set(CFG_WHITELIST_IDS, "not-json")
+        marrow.Save.cfg_set(CFG_WHITELIST_PATTERNS, r#"["[unclosed","^minecraft:.*_glass$"]"#)
+        marrow.Save.cfg_set(CFG_SHOW_HAND, "maybe")
+        on_init()
+        let loaded: Config = load_config()
+        assert loaded.flight_mode == .Default
+        assert near_f64(loaded.horizontal_speed, 1.0f64, 1.0e-9f64)
+        assert near_f64(loaded.vertical_speed, 10.0f64, 1.0e-9f64)
+        assert loaded.whitelist_ids.is_empty()
+        assert loaded.whitelist_patterns.len() == 2u64
+        assert !loaded.show_hand
+
+        // Full 25-field save + load round-trip.
+        let c: Config = Config.defaults()
+        c.flight_mode = .Creative
+        c.horizontal_speed = 2.5f64
+        c.vertical_speed = 4.25f64
+        c.ignore_all = false
+        c.ignore_transparent = true
+        c.ignore_custom = true
+        c.whitelist_ids.push("oak_planks")
+        c.whitelist_patterns.push(r"minecraft:.*_wool")
+        c.perspective = .ThirdPerson
+        c.show_hand = true
+        c.full_bright = true
+        c.outline_player = true
+        c.server_mode = .Whitelist
+        c.server_whitelist.push("play.example.com")
+        c.notify_tripod = false
+        save_config(c)
+        on_config_reload()
+        let rt: Config = load_config()
+        assert rt.flight_mode == .Creative
+        assert near_f64(rt.horizontal_speed, 2.5f64, 1.0e-9f64)
+        assert near_f64(rt.vertical_speed, 4.25f64, 1.0e-9f64)
+        assert !rt.ignore_all && rt.ignore_transparent && rt.ignore_custom
+        assert rt.whitelist_ids.len() == 1u64 && rt.whitelist_patterns.len() == 1u64
+        assert rt.perspective == .ThirdPerson && rt.show_hand && rt.full_bright && rt.outline_player
+        assert rt.server_mode == .Whitelist && rt.server_whitelist.len() == 1u64
+        assert !rt.notify_tripod
+    }
+
+    // Wrong target mod ID ignored on SCREEN_EVENT_OPEN_CONFIG.
+    marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+        kind: marrow.SCREEN_EVENT_OPEN_CONFIG,
+        screen_kind: marrow.SCREEN_KIND_TITLE,
+        flags: marrow.SCREEN_EV_HAS_PARENT,
+        width: 640u16, height: 360u16, class_hash: 1u64, parent_class_hash: 0u64,
+        target_mod_hash: prim.id_hash_full("other_mod"),
+    }))
+    provide { marrow.SimHost(sim) } {
+        on_screen_lifecycle()
+        assert !marrow.Ui.gui_screen_open()
+    }
+
+    // Matching target mod ID opens over TitleScreen (no player vitals) and stays open.
+    marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+        kind: marrow.SCREEN_EVENT_OPEN_CONFIG,
+        screen_kind: marrow.SCREEN_KIND_TITLE,
+        flags: marrow.SCREEN_EV_HAS_PARENT,
+        width: 640u16, height: 360u16, class_hash: 1u64, parent_class_hash: 0u64,
+        target_mod_hash: prim.id_hash_full(MOD_ID),
+    }))
+    provide { marrow.SimHost(sim) } {
+        on_screen_lifecycle()
+        assert marrow.Ui.gui_screen_open()
+        on_client_tick()
+        on_hud_2d()
+        assert marrow.Ui.gui_screen_open()
+    }
+
+    // Expand all 7 categories + regex error + render at 720p and 3440x1440 (1146x480) + high contrast.
+    provide { marrow.SimHost(sim) } {
+        let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        let ci: u64 = 0u64
+        while ci < CONFIG_CATEGORY_COUNT {
+            sl[0u64].screen.expanded[ci] = true
+            ci += 1u64
+        }
+        sl[0u64].screen.add_pattern_text = "[bad"
+        sl[0u64].screen.capturing_kb = KB_IDX_CONFIG_GUI.to_u8()
+        marrow.state_release<std.Box<LiveState>>(move lease)
+        on_hud_2d()
+    }
+
+    // Capture key `G` (SDL3 10) for `Config GUI`, then commit via `InputWrite`.
+    let g_ev: [marrow.RawInputEvent; 1] = [raw_key(marrow.RAW_INPUT_ACTION_PRESS, 71i32, 10i32)]
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.event_cancelled = false
+        marrow.sim_set_raw_input_events(mut s, g_ev)
+        s.viewport_w = 1146i32
+        s.viewport_h = 480i32
+    })
+    provide { marrow.SimHost(sim) } {
+        on_input()
+        let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        assert sl[0u64].screen.capturing_kb == CAPTURE_NONE
+        assert sl[0u64].screen.draft_keys[KB_IDX_CONFIG_GUI].current.key_code == 10i32
+        let committed: u32 = commit_draft_keybinds(sl[0u64].screen)
+        assert committed == 1u32
+        sl[0u64].high_contrast = true
+        sl[0u64].screen.draft.server_mode = .Blacklist
+        sl[0u64].screen.any_input_focused = true
+        marrow.state_release<std.Box<LiveState>>(move lease)
+        on_hud_2d()
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| {
+        s.event_cancelled && !s.exclusions.is_empty()
+    })
+
+    // Two-step Escape: first blurs focused input, second closes screen.
+    provide { marrow.SimHost(sim) } {
+        let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        sl[0u64].screen.any_input_focused = true
+        marrow.state_release<std.Box<LiveState>>(move lease)
+    }
+    let esc_ev: [marrow.RawInputEvent; 1] = [raw_key(marrow.RAW_INPUT_ACTION_PRESS, marrow.KEY_ESCAPE.to_i32(), SDL_KEY_ESCAPE)]
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_raw_input_events(mut s, esc_ev)
+    })
+    provide { marrow.SimHost(sim) } {
+        on_input()
+        assert marrow.Ui.gui_screen_open()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_raw_input_events(mut s, esc_ev)
+    })
+    provide { marrow.SimHost(sim) } {
+        on_input()
+        assert !marrow.Ui.gui_screen_open()
+        on_shutdown()
+    }
+}
+
+test "sim_toggle_tripod_combo_cancel_damage_server_and_shutdown" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+    seed_sim_keybinds(sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_vitals(20.0f32, marrow.GAME_MODE_SURVIVAL, marrow.PLAYER_FLAG_ON_GROUND)))
+    marrow.sim_set_player_eye_height(sim, marrow.LOCAL_PLAYER_ID, .Some(1.62f32))
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let wid: marrow.WorldIdentity = marrow.world_identity_empty()
+    wid.world_epoch = 1u64
+    wid.dim_epoch = 1u64
+    wid.dim_type_hash = 0x1111u64
+    marrow.sim_set_world_identity(sim, wid)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_client_tick()
+    }
+
+    // Tap F4 (press + release) -> enables Freecam, hides hand & block outline, activates Gpu.set_camera.
+    let f4_down: [marrow.RawInputEvent; 1] = [raw_key(marrow.RAW_INPUT_ACTION_PRESS, 293i32, DEFAULT_TOGGLE_KEY_SDL)]
+    let f4_up: [marrow.RawInputEvent; 1] = [raw_key(marrow.RAW_INPUT_ACTION_RELEASE, 293i32, DEFAULT_TOGGLE_KEY_SDL)]
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_raw_input_events(mut s, f4_down)
+    })
+    provide { marrow.SimHost(sim) } { on_input(); on_client_tick() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_raw_input_events(mut s, f4_up)
+    })
+    provide { marrow.SimHost(sim) } { on_input(); on_client_tick(); on_frame_begin() }
+
+    let (act, hh, oh, cpos): (bool, bool, bool, marrow.Vec3d) = read_gpu_flags(sim)
+    assert act && hh && oh
+    assert near_f64(cpos.y, 65.62f64, 1.0e-4f64)
+
+    // Hold F4 + press hotbar `2` (SDL3 31) -> cancels hotbar event and opens tripod #2 (no toggle on F4 release!).
+    let k2_down: [marrow.RawInputEvent; 1] = [raw_key(marrow.RAW_INPUT_ACTION_PRESS, 50i32, SDL_KEY_1 + 1i32)]
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.event_cancelled = false
+        marrow.sim_set_raw_input_events(mut s, f4_down)
+    })
+    provide { marrow.SimHost(sim) } { on_input() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.event_cancelled = false
+        marrow.sim_set_raw_input_events(mut s, k2_down)
+    })
+    provide { marrow.SimHost(sim) } { on_input() }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| { s.event_cancelled })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_raw_input_events(mut s, f4_up)
+    })
+    provide { marrow.SimHost(sim) } {
+        on_input()
+        on_client_tick()
+        let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        assert sl[0u64].ctrl.tripod_enabled && sl[0u64].ctrl.active_tripod == 2u8
+        marrow.state_release<std.Box<LiveState>>(move lease)
+    }
+
+    // Client commands: /freecam status & unrelated command passthrough.
+    assert send_cmd(sim, "/freecam status")
+    assert !send_cmd(sim, "/time set day")
+
+    // Survival damage triggers disableOnDamage and clears GPU overrides.
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_vitals(16.0f32, marrow.GAME_MODE_SURVIVAL, marrow.PLAYER_FLAG_ON_GROUND)))
+    provide { marrow.SimHost(sim) } { on_client_tick() }
+    let (act2, hh2, oh2, _): (bool, bool, bool, marrow.Vec3d) = read_gpu_flags(sim)
+    assert !act2 && !hh2 && !oh2
+
+    // Server blacklist blocks `/freecam toggle` on remote server.
+    marrow.sim_set_server_address(sim, "strict.server.example")
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set(CFG_SERVERS_MODE, "BLACKLIST")
+        marrow.Save.cfg_set(CFG_SERVERS_BLACKLIST, r#"["strict.server.example"]"#)
+        on_config_reload()
+    }
+    assert send_cmd(sim, "/freecam toggle")
+    let (act3, _, _, _): (bool, bool, bool, marrow.Vec3d) = read_gpu_flags(sim)
+    assert !act3
+
+    // Clear server address (singleplayer), toggle on, then swap dimension -> disables cleanly.
+    marrow.sim_set_server_address(sim, "")
+    assert send_cmd(sim, "/freecam toggle")
+    let (act4, _, _, _): (bool, bool, bool, marrow.Vec3d) = read_gpu_flags(sim)
+    assert act4
+    let wid2: marrow.WorldIdentity = wid
+    wid2.dim_epoch = 2u64
+    wid2.dim_type_hash = 0x2222u64
+    marrow.sim_set_world_identity(sim, wid2)
+    provide { marrow.SimHost(sim) } { on_client_tick() }
+    let (act5, _, _, _): (bool, bool, bool, marrow.Vec3d) = read_gpu_flags(sim)
+    assert !act5
+
+    // Toggle on, then shutdown -> clears all GPU overrides.
+    assert send_cmd(sim, "/freecam toggle")
+    provide { marrow.SimHost(sim) } { on_shutdown() }
+    let (act6, hh6, oh6, _): (bool, bool, bool, marrow.Vec3d) = read_gpu_flags(sim)
+    assert !act6 && !hh6 && !oh6
+}
+
+test "sim_world_collision_stone_glass_door_and_custom_regex" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let full_cube: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    marrow.sim_register_block_state(sim, 10u32, "minecraft:stone", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FULL_CUBE, 1.5f32, full_cube)
+    marrow.sim_set_block_class_name(sim, 10u32, "Block")
+    marrow.sim_register_block_state(sim, 11u32, "minecraft:glass", true, marrow.BLOCK_KNOWN, 0.3f32, full_cube)
+    marrow.sim_set_block_class_name(sim, 11u32, "TransparentBlock")
+    marrow.sim_register_block_state(sim, 12u32, "minecraft:oak_door[facing=north,open=false]", true, marrow.BLOCK_KNOWN, 3.0f32, full_cube)
+    marrow.sim_set_block_class_name(sim, 12u32, "DoorBlock")
+    marrow.sim_register_block_state(sim, 13u32, "minecraft:red_wool", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FULL_CUBE, 0.8f32, full_cube)
+    marrow.sim_set_block_class_name(sim, 13u32, "Block")
+
+    provide { marrow.SimHost(sim) } {
+        // Place glass at z=2, door at z=3, red_wool at z=4, stone at z=5 (at x=0, y=65).
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 2i32, 11u32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 3i32, 12u32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 4i32, 13u32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 5i32, 10u32)
+
+        let cfg: Config = Config.defaults()
+        cfg.ignore_all = false
+        cfg.ignore_transparent = true
+        cfg.ignore_openable = true
+        cfg.ignore_custom = true
+        cfg.whitelist_patterns.push(r"_wool$")
+        let filter: CollisionFilter = CollisionFilter.from_config(cfg)
+        let cache: BlockIgnoreCache = BlockIgnoreCache.new()
+
+        let cam: FreeCameraState = FreeCameraState.new()
+        cam.apply_position(FreecamPosition { x: 0.5f64, y: 65.1f64, z: 0.5f64, yaw: 0.0f32, pitch: 0.0f32 })
+        let fwd: CameraInput = camera_input_empty()
+        fwd.forward = true
+        // Move +8 blocks in one tick (substepped!): passes glass, door, red_wool; stops flush at stone z=5.0 (center 4.7)!
+        let mr: MoveResult = step_camera_world(mut cam, 0i32, fwd, .Default, 8.0f64, 1.0f64, filter, mut cache)
+        assert mr.hit_z
+        assert near_f64(cam.pos.z, 4.7f64, 1.0e-5f64)
+
+        // With `ignore_transparent = false`, stops flush at glass z=2.0 (center 1.7).
+        cfg.ignore_transparent = false
+        let filter2: CollisionFilter = CollisionFilter.from_config(cfg)
+        cache.clear()
+        cam.apply_position(FreecamPosition { x: 0.5f64, y: 65.1f64, z: 0.5f64, yaw: 0.0f32, pitch: 0.0f32 })
+        let mr2: MoveResult = step_camera_world(mut cam, 0i32, fwd, .Default, 8.0f64, 1.0f64, filter2, mut cache)
+        assert mr2.hit_z
+        assert near_f64(cam.pos.z, 1.7f64, 1.0e-5f64)
+
+        // `alwaysCheck = true` with `ignoreAll = true` still stops `ThirdPerson` against stone behind player.
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, -2i32, 10u32)
+        let cfg3: Config = Config.defaults()
+        cfg3.ignore_all = true
+        cfg3.always_check = true
+        cfg3.perspective = .ThirdPerson
+        let filter3: CollisionFilter = CollisionFilter.from_config(cfg3)
+        cache.clear()
+        cam.apply_position(FreecamPosition { x: 0.5f64, y: 65.1f64, z: 0.5f64, yaw: 0.0f32, pitch: 0.0f32 })
+        apply_perspective_world(mut cam, 0i32, .ThirdPerson, should_check_initial_collision(cfg3), filter3, mut cache)
+        assert cam.pos.z >= -0.7f64 - 1.0e-5f64 && cam.pos.z <= -0.6f64 + 1.0e-5f64
+    }
+}

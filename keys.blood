@@ -1,0 +1,435 @@
+namespace freecam
+
+// Key-binding helpers:
+//   - `ComboKeyState`: exact port of upstream `FreecamComboKeyMapping` (tap-and-release
+//     within `MAX_COMBO_HOLD_TICKS = 10` runs the primary action unless a hold-combo
+//     action fired while held).
+//   - `KeybindCatalogCache`: tracks Freecam's 5 `KeyMapping`s and vanilla
+//     `key.hotbar.1..9` from `marrow.Input.keybinds` so rebound hotbar keys work
+//     with `F4 + 1..9` / `Reset Tripod + 1..9` and the config screen can rebind
+//     all 5 Freecam bindings inline via `marrow.InputWrite`.
+
+/// Default maximum hold duration (in 20 Hz ticks) before releasing a combo key
+/// no longer triggers its tap action (upstream `FreecamKeyMappingBuilder.maxTicks = 10`).
+pub const MAX_COMBO_HOLD_TICKS: u64 = 10u64
+/// SDL3 USB scancode for `Escape` (`InputConstants.KEY_ESCAPE = 41` on MC `26.4.1`).
+pub const SDL_KEY_ESCAPE: i32 = 41i32
+/// SDL3 USB scancode for `1` (`30`..`38` = `1`..`9`).
+pub const SDL_KEY_1: i32 = 30i32
+/// Maximum host keybinds scanned when refreshing `KeybindCatalogCache`.
+priv const MAX_SCAN_KEYBINDS: u32 = 4096u32
+/// Maximum known keys scanned when resolving a display label for a newly captured key.
+priv const MAX_SCAN_KNOWN_KEYS: u32 = 2048u32
+
+/// State machine matching upstream `FreecamComboKeyMapping`.
+@derive(Copy, Eq)
+pub struct ComboKeyState {
+    /// Maximum hold ticks allowed for a release to queue a tap action (exclusive).
+    pub max_hold_ticks: u64
+    /// Ticks elapsed since the key was last used (combo fired or key released).
+    pub since_last_use: u64
+    /// Ticks elapsed since the key was last pressed down.
+    pub since_last_press: u64
+    /// Number of queued tap actions awaiting dispatch on tick while released.
+    pub queued: u32
+    /// Last observed logical `is_down` state.
+    pub is_down: bool
+    /// `true` if a hold-combo action fired during the current press (guards same-tick combos).
+    pub used_this_hold: bool
+    /// `true` if `set_down` already recorded an edge during the current tick (avoids double-firing with `just_pressed`).
+    pub saw_edge_this_tick: bool
+}
+
+/// Creates a fresh, idle `ComboKeyState` with `max_hold_ticks`.
+@budget(max_heap_allocs: 0)
+pub fn ComboKeyState.new(max_hold_ticks: u64) -> ComboKeyState {
+    ComboKeyState {
+        max_hold_ticks,
+        since_last_use: 1u64,
+        since_last_press: 0u64,
+        queued: 0u32,
+        is_down: false,
+        used_this_hold: false,
+        saw_edge_this_tick: false,
+    }
+}
+
+/// Resets the combo key state (for disconnect, screen open, or shutdown).
+@budget(max_heap_allocs: 0)
+pub fn ComboKeyState.reset(mut cs: ComboKeyState) {
+    cs.since_last_use = 1u64
+    cs.since_last_press = 0u64
+    cs.queued = 0u32
+    cs.is_down = false
+    cs.used_this_hold = false
+    cs.saw_edge_this_tick = false
+}
+
+/// Marks the current hold as consumed by a combo action (prevents tap on release).
+@budget(max_heap_allocs: 0)
+pub fn ComboKeyState.mark_used(mut cs: ComboKeyState) {
+    cs.since_last_use = 0u64
+    if cs.is_down {
+        cs.used_this_hold = true
+    }
+}
+
+/// Updates the down/up edge state (matches `FreecamComboKeyMapping.setDown`).
+@budget(max_heap_allocs: 0)
+pub fn ComboKeyState.set_down(mut cs: ComboKeyState, down: bool) {
+    if down == cs.is_down {
+        return
+    }
+    cs.saw_edge_this_tick = true
+    if down {
+        cs.since_last_press = 0u64
+        cs.used_this_hold = false
+        cs.is_down = true
+    } else {
+        if !cs.used_this_hold && cs.since_last_use > cs.since_last_press && cs.since_last_press < cs.max_hold_ticks {
+            if cs.queued < 16u32 {
+                cs.queued += 1u32
+            }
+        }
+        cs.since_last_use = 0u64
+        cs.used_this_hold = false
+        cs.is_down = false
+    }
+}
+
+/// Advances the combo key by one 20 Hz tick. Returns the number of queued tap
+/// actions to fire when released (`0` while held).
+@budget(max_heap_allocs: 0)
+pub fn ComboKeyState.tick(mut cs: ComboKeyState, down: bool, just_pressed: bool, combo_used: bool) -> u32 {
+    if cs.since_last_use < 1_000_000u64 { cs.since_last_use += 1u64 }
+    if cs.since_last_press < 1_000_000u64 { cs.since_last_press += 1u64 }
+
+    // Handle a fast sub-tick press+release observed via `keybind_just_pressed`
+    // only when `on_input` did not already record the edge this tick.
+    if just_pressed && !down && !cs.is_down && !cs.saw_edge_this_tick && cs.queued == 0u32 {
+        if !combo_used {
+            cs.set_down(true)
+            cs.set_down(false)
+        } else {
+            cs.mark_used()
+        }
+    } else {
+        cs.set_down(down)
+    }
+    cs.saw_edge_this_tick = false
+
+    if cs.is_down {
+        if combo_used {
+            cs.mark_used()
+        }
+        return 0u32
+    }
+    if combo_used {
+        cs.queued = 0u32
+        cs.mark_used()
+        return 0u32
+    }
+    let fires: u32 = cs.queued
+    cs.queued = 0u32
+    fires
+}
+
+/// Compact copyable `(key_type, key_code)` binding used for fast `on_input` matching.
+@derive(Copy, Eq)
+pub struct KeyTarget {
+    /// `marrow.KEY_TYPE_KEYBOARD` (`0`) or `marrow.KEY_TYPE_MOUSE` (`1`).
+    pub key_type: u8
+    /// SDL3 scancode (`0` = unbound) or SDL3 mouse button (`1..=32`).
+    pub key_code: i32
+    /// Modifier chord mask (`marrow.KEYBIND_MOD_*`).
+    pub mod_mask: u16
+}
+
+/// Returns an unbound `KeyTarget`.
+@budget(max_heap_allocs: 0)
+pub fn key_target_unbound() -> KeyTarget {
+    KeyTarget { key_type: marrow.KEY_TYPE_KEYBOARD, key_code: 0i32, mod_mask: 0u16 }
+}
+
+/// Returns `true` when `t` is unbound.
+@budget(max_heap_allocs: 0)
+pub fn key_target_is_unbound(t: KeyTarget) -> bool {
+    t.key_type == marrow.KEY_TYPE_KEYBOARD && t.key_code <= 0i32
+}
+
+/// Converts a GLFW mouse button (`0..=31`) to an SDL3 mouse button (`1..=32`).
+@budget(max_heap_allocs: 0)
+pub fn glfw_to_sdl_mouse_button(glfw_btn: i32) -> i32 {
+    if glfw_btn == 0i32 { 1i32 }
+    else if glfw_btn == 1i32 { 3i32 }
+    else if glfw_btn == 2i32 { 2i32 }
+    else if glfw_btn >= 3i32 && glfw_btn < 32i32 { glfw_btn + 1i32 }
+    else { 0i32 }
+}
+
+/// Returns `true` when `ev` matches the key/mouse button of `t`.
+@budget(max_heap_allocs: 0)
+pub fn raw_event_matches_target(ev: marrow.RawInputEvent, t: KeyTarget) -> bool {
+    if key_target_is_unbound(t) {
+        return false
+    }
+    if t.key_type == marrow.KEY_TYPE_KEYBOARD && ev.kind == marrow.RAW_INPUT_KEY {
+        return ev.native_code > 0i32 && ev.native_code == t.key_code
+    }
+    if t.key_type == marrow.KEY_TYPE_MOUSE && ev.kind == marrow.RAW_INPUT_MOUSE_BTN {
+        let btn: i32 = if ev.native_code >= 1i32 && ev.native_code <= 32i32 {
+            ev.native_code
+        } else {
+            glfw_to_sdl_mouse_button(ev.code)
+        }
+        return btn > 0i32 && btn == t.key_code
+    }
+    false
+}
+
+/// Snapshot of one of Freecam's 5 `KeyMapping` entries from the host catalog.
+pub struct BoundKeyInfo {
+    /// Host `KeybindInfo.id_hash` (`xxh64(name_key, 0)`), passed to `InputWrite.keybind_set`.
+    pub catalog_hash: u64
+    /// Currently bound target.
+    pub current: KeyTarget
+    /// Default target.
+    pub default_target: KeyTarget
+    /// Localized display label for the currently bound key (for example `"F4"` or `"Not Bound"`).
+    pub key_label: str
+    /// Localized display label for the default key.
+    pub default_label: str
+    /// `true` when populated from the live host catalog.
+    pub present: bool
+    /// `true` when flagged as conflicting with another binding.
+    pub conflict: bool
+}
+
+/// Clones a `BoundKeyInfo`.
+pub fn clone_bound_key(b: BoundKeyInfo) -> BoundKeyInfo {
+    BoundKeyInfo {
+        catalog_hash: b.catalog_hash,
+        current: b.current,
+        default_target: b.default_target,
+        key_label: b.key_label.clone(),
+        default_label: b.default_label.clone(),
+        present: b.present,
+        conflict: b.conflict,
+    }
+}
+
+priv fn default_bound_key(idx: u64) -> BoundKeyInfo {
+    let def_sdl: i32 = keybind_default_sdl(idx)
+    let tgt: KeyTarget = KeyTarget { key_type: marrow.KEY_TYPE_KEYBOARD, key_code: def_sdl, mod_mask: 0u16 }
+    let lbl: str = if idx == KB_IDX_TOGGLE { "F4" } else { "Not Bound" }
+    BoundKeyInfo {
+        catalog_hash: prim.id_hash_full(keybind_name_key(idx)),
+        current: tgt,
+        default_target: tgt,
+        key_label: lbl.clone(),
+        default_label: lbl,
+        present: false,
+        conflict: false,
+    }
+}
+
+/// Cached view of Freecam's 5 bindings and vanilla's 9 hotbar slot bindings.
+pub struct KeybindCatalogCache {
+    /// Last synced `Input.keybinds_revision()`.
+    pub revision: u64
+    /// `true` once synced at least once.
+    pub synced: bool
+    /// `TBL_KEYBIND` `id_hash` values for `Input.keybind_down` / `keybind_just_pressed`.
+    pub def_hashes: [u64; 5]
+    /// Freecam's 5 host `KeyMapping` snapshots (length always `5`).
+    pub own: Vec<BoundKeyInfo>
+    /// Vanilla `key.hotbar.1..9` targets (defaults to SDL3 `30..=38` before first sync).
+    pub hotbar: [KeyTarget; 9]
+}
+
+/// Creates a `KeybindCatalogCache` seeded with default bindings and `TBL_KEYBIND` hashes.
+pub fn KeybindCatalogCache.new() -> KeybindCatalogCache {
+    let own: Vec<BoundKeyInfo> = Vec.with_capacity<BoundKeyInfo>(FREECAM_KEYBIND_COUNT)
+    let i: u64 = 0u64
+    while i < FREECAM_KEYBIND_COUNT {
+        own.push(default_bound_key(i))
+        i += 1u64
+    }
+    let hotbar: [KeyTarget; 9] = [key_target_unbound(); 9]
+    let h: u64 = 0u64
+    while h < 9u64 {
+        hotbar[h] = KeyTarget {
+            key_type: marrow.KEY_TYPE_KEYBOARD,
+            key_code: SDL_KEY_1 + h.to_i32(),
+            mod_mask: 0u16,
+        }
+        h += 1u64
+    }
+    KeybindCatalogCache {
+        revision: 0u64,
+        synced: false,
+        def_hashes: [
+            keybind_def_hash(KB_IDX_TOGGLE),
+            keybind_def_hash(KB_IDX_CONTROL_PLAYER),
+            keybind_def_hash(KB_IDX_TRIPOD_RESET),
+            keybind_def_hash(KB_IDX_CONFIG_GUI),
+            keybind_def_hash(KB_IDX_OUTLINE_TOGGLE),
+        ],
+        own: move own,
+        hotbar,
+    }
+}
+
+priv fn read_kb_text(index: u32, kind: u8) -> str needs { marrow.Input } {
+    let buf: [u8; 256] = [0u8; 256]
+    let total: u32 = marrow.Input.keybind_text(index, kind, mut buf)
+    if total == 0u32 {
+        return ""
+    }
+    let n: u64 = if total.to_u64() < 256u64 { total.to_u64() } else { 256u64 }
+    if !std.bytes.is_valid_utf8(buf[0u64..n]) {
+        return ""
+    }
+    try { std.text.from_utf8_slice(buf[0u64..n])? } catch { std.Malformed { .. } => "" }
+}
+
+/// Refreshes `cache` from `marrow.Input.keybinds` whenever `keybinds_revision()` changes.
+pub fn sync_keybind_catalog(mut cache: KeybindCatalogCache) -> bool needs { marrow.Input } {
+    let rev: u64 = marrow.Input.keybinds_revision()
+    if rev == 0u64 || (cache.synced && cache.revision == rev) {
+        return false
+    }
+    let raw_cnt: u32 = marrow.Input.keybind_count()
+    let cnt: u32 = if raw_cnt > MAX_SCAN_KEYBINDS { MAX_SCAN_KEYBINDS } else { raw_cnt }
+    let chunk: [marrow.KeybindInfo; 32] = [marrow.keybind_info_empty(); 32]
+    let start: u32 = 0u32
+    while start < cnt {
+        let got: u32 = marrow.Input.keybinds(start, mut chunk)
+        if got == 0u32 { break }
+        let lim: u32 = if start + got > cnt { cnt - start } else { got }
+        let i: u32 = 0u32
+        while i < lim {
+            let info: marrow.KeybindInfo = chunk[i.to_u64()]
+            let idx: u32 = start + i
+            let name: str = read_kb_text(idx, marrow.KEYBIND_TEXT_NAME_KEY)
+            if keybind_index_for_name(name) is .Some(oi) {
+                let kl: str = read_kb_text(idx, marrow.KEYBIND_TEXT_KEY_LABEL)
+                let dl: str = read_kb_text(idx, marrow.KEYBIND_TEXT_DEFAULT_KEY_LABEL)
+                let cur: KeyTarget = KeyTarget {
+                    key_type: info.key_type,
+                    key_code: info.key_code,
+                    mod_mask: info.mod_mask & marrow.KEYBIND_MOD_MASK,
+                }
+                let def_t: KeyTarget = KeyTarget {
+                    key_type: info.default_key_type,
+                    key_code: info.default_key_code,
+                    mod_mask: info.default_mod_mask & marrow.KEYBIND_MOD_MASK,
+                }
+                cache.own[oi] = BoundKeyInfo {
+                    catalog_hash: info.id_hash,
+                    current: cur,
+                    default_target: def_t,
+                    key_label: if kl.is_empty() { fallback_key_label(cur) } else { kl },
+                    default_label: if dl.is_empty() { fallback_key_label(def_t) } else { dl },
+                    present: true,
+                    conflict: (info.flags & marrow.KEYBIND_FLAG_CONFLICT) != 0u32,
+                }
+            } else {
+                let slot: u8 = tripod_slot_from_hotbar_name(name)
+                if slot != TRIPOD_NONE {
+                    cache.hotbar[(slot - 1u8).to_u64()] = KeyTarget {
+                        key_type: info.key_type,
+                        key_code: info.key_code,
+                        mod_mask: 0u16,
+                    }
+                }
+            }
+            i += 1u32
+        }
+        start += lim
+    }
+    cache.revision = rev
+    cache.synced = true
+    true
+}
+
+/// Matches a raw input event against the 9 cached vanilla hotbar bindings (`1..=9`).
+/// Also falls back to GLFW `KEY_1..KEY_9` when `native_code == 0` (e.g. `SimHost`).
+@budget(max_heap_allocs: 0)
+pub fn match_hotbar_raw_event(cache: KeybindCatalogCache, ev: marrow.RawInputEvent) -> u8 {
+    let i: u64 = 0u64
+    while i < 9u64 {
+        if raw_event_matches_target(ev, cache.hotbar[i]) {
+            return (i + 1u64).to_u8()
+        }
+        i += 1u64
+    }
+    if ev.kind == marrow.RAW_INPUT_KEY && ev.native_code == 0i32 && ev.code >= 0i32 {
+        return tripod_slot_from_glfw_key(ev.code.to_u32())
+    }
+    TRIPOD_NONE
+}
+
+/// Returns a readable fallback label for `t` when the host known-key catalog lacks an entry.
+pub fn fallback_key_label(t: KeyTarget) -> str {
+    if key_target_is_unbound(t) {
+        return "Not Bound"
+    }
+    if t.key_type == marrow.KEY_TYPE_MOUSE {
+        if t.key_code == 1i32 { return "Left Button" }
+        if t.key_code == 2i32 { return "Middle Button" }
+        if t.key_code == 3i32 { return "Right Button" }
+        let b: i32 = t.key_code
+        return "Button ${b}"
+    }
+    let c: i32 = t.key_code
+    if c >= 4i32 && c <= 29i32 {
+        let letters: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let idx: u64 = (c - 4i32).to_u64()
+        return letters[idx..(idx + 1u64)].clone()
+    }
+    if c >= 30i32 && c <= 38i32 {
+        let d: i32 = c - 29i32
+        return "${d}"
+    }
+    if c == 39i32 { return "0" }
+    if c >= 58i32 && c <= 69i32 {
+        let f: i32 = c - 57i32
+        return "F${f}"
+    }
+    "Key ${c}"
+}
+
+/// Resolves a localized display label for `(key_type, key_code)` from `Input.known_keys`.
+pub fn lookup_known_key_label(t: KeyTarget, not_bound_label: str) -> str needs { marrow.Input } {
+    if key_target_is_unbound(t) {
+        return not_bound_label.clone()
+    }
+    let raw_cnt: u32 = marrow.Input.known_key_count()
+    let cnt: u32 = if raw_cnt > MAX_SCAN_KNOWN_KEYS { MAX_SCAN_KNOWN_KEYS } else { raw_cnt }
+    let chunk: [marrow.KnownKeyInfo; 32] = [marrow.known_key_info_empty(); 32]
+    let start: u32 = 0u32
+    while start < cnt {
+        let got: u32 = marrow.Input.known_keys(start, mut chunk)
+        if got == 0u32 { break }
+        let lim: u32 = if start + got > cnt { cnt - start } else { got }
+        let i: u32 = 0u32
+        while i < lim {
+            let kk: marrow.KnownKeyInfo = chunk[i.to_u64()]
+            if kk.key_type == t.key_type && kk.code == t.key_code {
+                let buf: [u8; 128] = [0u8; 128]
+                let n: u32 = marrow.Input.known_key_text(start + i, marrow.KNOWN_KEY_TEXT_DISPLAY_NAME, mut buf)
+                if n > 0u32 && n <= 128u32 && std.bytes.is_valid_utf8(buf[0u64..n.to_u64()]) {
+                    let s: str = try { std.text.from_utf8_slice(buf[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "" }
+                    if !s.is_empty() {
+                        return s
+                    }
+                }
+                break
+            }
+            i += 1u32
+        }
+        start += lim
+    }
+    fallback_key_label(t)
+}

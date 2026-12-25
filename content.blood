@@ -1,0 +1,161 @@
+namespace freecam
+
+// Declarative MCNT content registration for Freecam's 5 key bindings.
+//
+// Keeps the exact upstream resource namespace `freecam` and `KeyMapping.Category`
+// identifier `freecam:controls` (`key.category.freecam.controls`).
+//
+// Note: Minecraft's `Identifier.tryParse` accepts only lowercase `[a-z0-9/._-]`
+// in `TBL_KEYBIND` paths, so upstream `controlPlayer.toggle` and
+// `outlinePlayer.toggle` register as `control_player.toggle` and
+// `outline_player.toggle`. All 18 locale files under `assets/freecam/lang/`
+// ship both the exact upstream keys and the lowercase aliases.
+
+/// Marrow mod ID and Blood package name.
+pub const MOD_ID: str = "freecam"
+
+/// Upstream Minecraft resource namespace under `assets/freecam/`.
+pub const RESOURCE_NS: str = "freecam"
+
+/// Upstream `KeyMapping.Category` identifier (`freecam:controls`).
+pub const KEYBIND_CATEGORY_ID: str = "freecam:controls"
+
+/// Upstream `KeyMapping.Category` translation key (`"Freecam"` in `en_us.json`).
+pub const KEYBIND_CATEGORY_KEY: str = "key.category.freecam.controls"
+
+/// Number of declarative `TBL_KEYBIND` entries registered by Freecam.
+pub const FREECAM_KEYBIND_COUNT: u64 = 5u64
+
+/// Binding index for `Toggle Freecam` (`F4` default; hold + hotbar `1..9` for tripods).
+pub const KB_IDX_TOGGLE: u64 = 0u64
+/// Binding index for `Control Player` (unbound default).
+pub const KB_IDX_CONTROL_PLAYER: u64 = 1u64
+/// Binding index for `Reset Tripod` (unbound default; hold + hotbar `1..9`).
+pub const KB_IDX_TRIPOD_RESET: u64 = 2u64
+/// Binding index for `Config GUI` (unbound default).
+pub const KB_IDX_CONFIG_GUI: u64 = 3u64
+/// Binding index for `Toggle Outline Player` (unbound default).
+pub const KB_IDX_OUTLINE_TOGGLE: u64 = 4u64
+
+/// `TBL_KEYBIND` path for `Toggle Freecam`.
+pub const KB_PATH_TOGGLE: str = "toggle"
+/// `TBL_KEYBIND` path for `Control Player`.
+pub const KB_PATH_CONTROL_PLAYER: str = "control_player.toggle"
+/// `TBL_KEYBIND` path for `Reset Tripod`.
+pub const KB_PATH_TRIPOD_RESET: str = "tripod.reset"
+/// `TBL_KEYBIND` path for `Config GUI`.
+pub const KB_PATH_CONFIG_GUI: str = "config.open"
+/// `TBL_KEYBIND` path for `Toggle Outline Player`.
+pub const KB_PATH_OUTLINE_TOGGLE: str = "outline_player.toggle"
+
+/// Registered `KeyMapping` name key for `Toggle Freecam`.
+pub const KB_NAME_TOGGLE: str = "key.freecam.toggle"
+/// Registered `KeyMapping` name key for `Control Player`.
+pub const KB_NAME_CONTROL_PLAYER: str = "key.freecam.control_player.toggle"
+/// Registered `KeyMapping` name key for `Reset Tripod`.
+pub const KB_NAME_TRIPOD_RESET: str = "key.freecam.tripod.reset"
+/// Registered `KeyMapping` name key for `Config GUI`.
+pub const KB_NAME_CONFIG_GUI: str = "key.freecam.config.open"
+/// Registered `KeyMapping` name key for `Toggle Outline Player`.
+pub const KB_NAME_OUTLINE_TOGGLE: str = "key.freecam.outline_player.toggle"
+
+/// Default `Toggle Freecam` key as a GLFW keycode (`GLFW_KEY_F4 = 293`, mapped to SDL3 `61` by the host).
+pub const DEFAULT_TOGGLE_KEY_GLFW: u16 = 293u16
+/// Default `Toggle Freecam` key as an SDL3 USB scancode (`SDL_SCANCODE_F4 = 61`).
+pub const DEFAULT_TOGGLE_KEY_SDL: i32 = 61i32
+/// Unbound `KeybindDef.default_key` sentinel (`0`).
+pub const DEFAULT_KEY_UNBOUND: u16 = 0u16
+
+/// Returns the `TBL_KEYBIND` `id_hash` for `freecam:<path>` used by `Input.keybind_down`.
+pub fn keybind_def_hash(idx: u64) -> u64 {
+    if idx == KB_IDX_TOGGLE {
+        content.id_hash(RESOURCE_NS, KB_PATH_TOGGLE)
+    } else if idx == KB_IDX_CONTROL_PLAYER {
+        content.id_hash(RESOURCE_NS, KB_PATH_CONTROL_PLAYER)
+    } else if idx == KB_IDX_TRIPOD_RESET {
+        content.id_hash(RESOURCE_NS, KB_PATH_TRIPOD_RESET)
+    } else if idx == KB_IDX_CONFIG_GUI {
+        content.id_hash(RESOURCE_NS, KB_PATH_CONFIG_GUI)
+    } else {
+        content.id_hash(RESOURCE_NS, KB_PATH_OUTLINE_TOGGLE)
+    }
+}
+
+/// Returns the registered `KeyMapping.getName()` string for binding index `0..5`.
+@budget(max_heap_allocs: 0)
+pub fn keybind_name_key(idx: u64) -> str {
+    if idx == KB_IDX_TOGGLE {
+        KB_NAME_TOGGLE
+    } else if idx == KB_IDX_CONTROL_PLAYER {
+        KB_NAME_CONTROL_PLAYER
+    } else if idx == KB_IDX_TRIPOD_RESET {
+        KB_NAME_TRIPOD_RESET
+    } else if idx == KB_IDX_CONFIG_GUI {
+        KB_NAME_CONFIG_GUI
+    } else {
+        KB_NAME_OUTLINE_TOGGLE
+    }
+}
+
+/// Returns the English fallback display label for binding index `0..5`.
+@budget(max_heap_allocs: 0)
+pub fn keybind_fallback_label(idx: u64) -> str {
+    if idx == KB_IDX_TOGGLE {
+        "Toggle Freecam"
+    } else if idx == KB_IDX_CONTROL_PLAYER {
+        "Control Player"
+    } else if idx == KB_IDX_TRIPOD_RESET {
+        "Reset Tripod"
+    } else if idx == KB_IDX_CONFIG_GUI {
+        "Config GUI"
+    } else {
+        "Toggle Outline Player"
+    }
+}
+
+/// Returns the default SDL3 keyboard scancode for binding index `0..5` (`0` when unbound).
+@budget(max_heap_allocs: 0)
+pub fn keybind_default_sdl(idx: u64) -> i32 {
+    if idx == KB_IDX_TOGGLE { DEFAULT_TOGGLE_KEY_SDL } else { 0i32 }
+}
+
+/// Returns the binding index `0..5` matching a `KeyMapping` name key, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn keybind_index_for_name(name: str) -> Option<u64> {
+    if name == KB_NAME_TOGGLE {
+        .Some(KB_IDX_TOGGLE)
+    } else if name == KB_NAME_CONTROL_PLAYER {
+        .Some(KB_IDX_CONTROL_PLAYER)
+    } else if name == KB_NAME_TRIPOD_RESET {
+        .Some(KB_IDX_TRIPOD_RESET)
+    } else if name == KB_NAME_CONFIG_GUI {
+        .Some(KB_IDX_CONFIG_GUI)
+    } else if name == KB_NAME_OUTLINE_TOGGLE {
+        .Some(KB_IDX_OUTLINE_TOGGLE)
+    } else {
+        .None
+    }
+}
+
+priv fn make_kb_def(default_key: u16) -> content.KeybindDef {
+    content.KeybindDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        category_off: 0u32,
+        category_len: 0u32,
+        default_key,
+        mod_mask: 0u16,
+        context: content.KEYCTX_INGAME,
+    }
+}
+
+/// Registers all 5 Freecam `TBL_KEYBIND` entries into `pack`.
+/// Harvested automatically by `marrow fuse --compile`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    pack.add_keybind(RESOURCE_NS, KB_PATH_TOGGLE, KEYBIND_CATEGORY_KEY, make_kb_def(DEFAULT_TOGGLE_KEY_GLFW))
+    pack.add_keybind(RESOURCE_NS, KB_PATH_CONTROL_PLAYER, KEYBIND_CATEGORY_KEY, make_kb_def(DEFAULT_KEY_UNBOUND))
+    pack.add_keybind(RESOURCE_NS, KB_PATH_TRIPOD_RESET, KEYBIND_CATEGORY_KEY, make_kb_def(DEFAULT_KEY_UNBOUND))
+    pack.add_keybind(RESOURCE_NS, KB_PATH_CONFIG_GUI, KEYBIND_CATEGORY_KEY, make_kb_def(DEFAULT_KEY_UNBOUND))
+    pack.add_keybind(RESOURCE_NS, KB_PATH_OUTLINE_TOGGLE, KEYBIND_CATEGORY_KEY, make_kb_def(DEFAULT_KEY_UNBOUND))
+}

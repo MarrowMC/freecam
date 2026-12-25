@@ -1,0 +1,1291 @@
+namespace freecam
+
+// Client-side configuration matching upstream `ModConfigDTO` and `ModConfigImpl`
+// (v1.6.1, 25 persisted fields across 6 data groups + 5 key bindings in Controls).
+//
+// Note: Defaults match upstream `ModConfigDTO.java` strictly (in particular,
+// `collision.ignoreTransparent` and `collision.ignoreOpenable` default to `false`,
+// while `collision.ignoreAll` defaults to `true`; upstream's README is stale on
+// those two fields).
+//
+// Persisted via `marrow.Save.cfg_get` / `cfg_set` into `<game_dir>/config/freecam.bcfg`.
+// Session-only UI and active-freecam state are never persisted.
+
+/// Total number of persisted `ModConfigDTO` fields.
+pub const CONFIG_OPTION_COUNT: u32 = 25u32
+/// Minimum horizontal/vertical camera speed in blocks/tick (upstream `MIN_SPEED = 0.0`).
+pub const MIN_SPEED: f64 = 0.0f64
+/// Maximum horizontal/vertical camera speed in blocks/tick (upstream `MAX_SPEED = 10.0`).
+pub const MAX_SPEED: f64 = 10.0f64
+/// Default horizontal/vertical camera speed (upstream `1.0`).
+pub const DEFAULT_SPEED: f64 = 1.0f64
+/// Slider integer scale factor (2 decimal places, upstream `SLIDER_SCALE = 100.0`).
+pub const SLIDER_SCALE: f64 = 100.0f64
+/// Minimum integer slider position (`0` = `0.00`).
+pub const MIN_SPEED_SLIDER: i32 = 0i32
+/// Maximum integer slider position (`1000` = `10.00`).
+pub const MAX_SPEED_SLIDER: i32 = 1000i32
+/// Default integer slider position (`100` = `1.00`).
+pub const DEFAULT_SPEED_SLIDER: i32 = 100i32
+
+/// Maximum entries retained in any string list (`whitelist.ids`, `whitelist.patterns`, `servers.*`).
+pub const MAX_LIST_ENTRIES: u64 = 128u64
+/// Maximum UTF-8 byte length of one string list entry.
+pub const MAX_ENTRY_BYTES: u64 = 256u64
+/// Maximum serialized `.bcfg` value byte length.
+pub const MAX_CFG_RAW_BYTES: u64 = 16_000u64
+/// Maximum JSON document byte length accepted by `parse_config_json`.
+pub const MAX_JSON_BYTES: u64 = 65_536u64
+
+/// `.bcfg` key for `movement.flightMode`.
+pub const CFG_FLIGHT_MODE: str = "movement.flightMode"
+/// `.bcfg` key for `movement.horizontalSpeed`.
+pub const CFG_HORIZONTAL_SPEED: str = "movement.horizontalSpeed"
+/// `.bcfg` key for `movement.verticalSpeed`.
+pub const CFG_VERTICAL_SPEED: str = "movement.verticalSpeed"
+/// `.bcfg` key for `collision.ignoreTransparent`.
+pub const CFG_IGNORE_TRANSPARENT: str = "collision.ignoreTransparent"
+/// `.bcfg` key for `collision.ignoreOpenable`.
+pub const CFG_IGNORE_OPENABLE: str = "collision.ignoreOpenable"
+/// `.bcfg` key for `collision.ignoreCustom`.
+pub const CFG_IGNORE_CUSTOM: str = "collision.ignoreCustom"
+/// `.bcfg` key for `collision.whitelist.ids` (JSON string array).
+pub const CFG_WHITELIST_IDS: str = "collision.whitelist.ids"
+/// `.bcfg` key for `collision.whitelist.patterns` (JSON string array).
+pub const CFG_WHITELIST_PATTERNS: str = "collision.whitelist.patterns"
+/// `.bcfg` key for `collision.ignoreAll`.
+pub const CFG_IGNORE_ALL: str = "collision.ignoreAll"
+/// `.bcfg` key for `collision.alwaysCheck`.
+pub const CFG_ALWAYS_CHECK: str = "collision.alwaysCheck"
+/// `.bcfg` key for `visual.perspective`.
+pub const CFG_PERSPECTIVE: str = "visual.perspective"
+/// `.bcfg` key for `visual.showPlayer`.
+pub const CFG_SHOW_PLAYER: str = "visual.showPlayer"
+/// `.bcfg` key for `visual.showHand`.
+pub const CFG_SHOW_HAND: str = "visual.showHand"
+/// `.bcfg` key for `visual.fullBright`.
+pub const CFG_FULL_BRIGHT: str = "visual.fullBright"
+/// `.bcfg` key for `visual.showSubmersion`.
+pub const CFG_SHOW_SUBMERSION: str = "visual.showSubmersion"
+/// `.bcfg` key for `visual.outlinePlayer`.
+pub const CFG_OUTLINE_PLAYER: str = "visual.outlinePlayer"
+/// `.bcfg` key for `utility.disableOnDamage`.
+pub const CFG_DISABLE_ON_DAMAGE: str = "utility.disableOnDamage"
+/// `.bcfg` key for `utility.freezePlayer`.
+pub const CFG_FREEZE_PLAYER: str = "utility.freezePlayer"
+/// `.bcfg` key for `utility.allowInteract`.
+pub const CFG_ALLOW_INTERACT: str = "utility.allowInteract"
+/// `.bcfg` key for `utility.interactionMode`.
+pub const CFG_INTERACTION_MODE: str = "utility.interactionMode"
+/// `.bcfg` key for `servers.mode`.
+pub const CFG_SERVERS_MODE: str = "servers.mode"
+/// `.bcfg` key for `servers.whitelist` (JSON string array).
+pub const CFG_SERVERS_WHITELIST: str = "servers.whitelist"
+/// `.bcfg` key for `servers.blacklist` (JSON string array).
+pub const CFG_SERVERS_BLACKLIST: str = "servers.blacklist"
+/// `.bcfg` key for `notification.notifyFreecam`.
+pub const CFG_NOTIFY_FREECAM: str = "notification.notifyFreecam"
+/// `.bcfg` key for `notification.notifyTripod`.
+pub const CFG_NOTIFY_TRIPOD: str = "notification.notifyTripod"
+
+/// Camera flight physics mode (upstream `FlightMode`).
+@derive(Copy, Eq)
+pub enum FlightMode {
+    /// Vanilla creative-style flight with acceleration and drift (`CREATIVE`).
+    Creative
+    /// Static velocity with no drifting (`DEFAULT`).
+    Default
+}
+
+/// Initial camera perspective applied when entering Freecam (upstream `Perspective`).
+@derive(Copy, Eq)
+pub enum Perspective {
+    /// Just in front of the player's eyes (`+0.4` blocks).
+    FirstPerson
+    /// Behind the player (`-4.0` blocks).
+    ThirdPerson
+    /// In front of the player facing back (mirrored rotation, then `-4.0` blocks).
+    ThirdPersonMirror
+    /// Directly at the player's eye position (no offset).
+    Inside
+}
+
+/// Source entity/pose for block and entity interactions when `allowInteract` is enabled.
+@derive(Copy, Eq)
+pub enum InteractionMode {
+    /// Interactions pick from the detached camera (`CAMERA`).
+    Camera
+    /// Interactions pick from the player body (`PLAYER`).
+    Player
+}
+
+/// Multiplayer server restriction mode (upstream `ModConfigDTO.ServerRestriction`).
+@derive(Copy, Eq)
+pub enum ServerRestriction {
+    /// No server restriction (`NONE`).
+    None
+    /// Allow only servers listed in `servers.whitelist` (`WHITELIST`).
+    Whitelist
+    /// Disallow servers listed in `servers.blacklist` (`BLACKLIST`).
+    Blacklist
+}
+
+/// Complete Freecam configuration matching upstream `ModConfigDTO` (`v1.6.1`).
+pub struct Config {
+    /// `movement.flightMode` (default `Default`).
+    pub flight_mode: FlightMode
+    /// `movement.horizontalSpeed` in `[0.0, 10.0]` (default `1.0`).
+    pub horizontal_speed: f64
+    /// `movement.verticalSpeed` in `[0.0, 10.0]` (default `1.0`).
+    pub vertical_speed: f64
+    /// `collision.ignoreTransparent` (default `false`).
+    pub ignore_transparent: bool
+    /// `collision.ignoreOpenable` (default `false`).
+    pub ignore_openable: bool
+    /// `collision.ignoreCustom` (default `false`).
+    pub ignore_custom: bool
+    /// `collision.whitelist.ids` (default empty).
+    pub whitelist_ids: Vec<str>
+    /// `collision.whitelist.patterns` (default empty).
+    pub whitelist_patterns: Vec<str>
+    /// `collision.ignoreAll` (default `true`).
+    pub ignore_all: bool
+    /// `collision.alwaysCheck` (default `false`).
+    pub always_check: bool
+    /// `visual.perspective` (default `Inside`).
+    pub perspective: Perspective
+    /// `visual.showPlayer` (default `true`).
+    pub show_player: bool
+    /// `visual.showHand` (default `false`).
+    pub show_hand: bool
+    /// `visual.fullBright` (default `false`).
+    pub full_bright: bool
+    /// `visual.showSubmersion` (default `false`).
+    pub show_submersion: bool
+    /// `visual.outlinePlayer` (default `false`).
+    pub outline_player: bool
+    /// `utility.disableOnDamage` (default `true`).
+    pub disable_on_damage: bool
+    /// `utility.freezePlayer` (default `false`).
+    pub freeze_player: bool
+    /// `utility.allowInteract` (default `false`).
+    pub allow_interact: bool
+    /// `utility.interactionMode` (default `Camera`).
+    pub interaction_mode: InteractionMode
+    /// `servers.mode` (default `None`).
+    pub server_mode: ServerRestriction
+    /// `servers.whitelist` (default empty).
+    pub server_whitelist: Vec<str>
+    /// `servers.blacklist` (default empty).
+    pub server_blacklist: Vec<str>
+    /// `notification.notifyFreecam` (default `true`).
+    pub notify_freecam: bool
+    /// `notification.notifyTripod` (default `true`).
+    pub notify_tripod: bool
+}
+
+/// Returns a `Config` populated with exact upstream `ModConfigDTO` `v1.6.1` defaults.
+pub fn Config.defaults() -> Config {
+    Config {
+        flight_mode: .Default,
+        horizontal_speed: DEFAULT_SPEED,
+        vertical_speed: DEFAULT_SPEED,
+        ignore_transparent: false,
+        ignore_openable: false,
+        ignore_custom: false,
+        whitelist_ids: Vec.new<str>(),
+        whitelist_patterns: Vec.new<str>(),
+        ignore_all: true,
+        always_check: false,
+        perspective: .Inside,
+        show_player: true,
+        show_hand: false,
+        full_bright: false,
+        show_submersion: false,
+        outline_player: false,
+        disable_on_damage: true,
+        freeze_player: false,
+        allow_interact: false,
+        interaction_mode: .Camera,
+        server_mode: .None,
+        server_whitelist: Vec.new<str>(),
+        server_blacklist: Vec.new<str>(),
+        notify_freecam: true,
+        notify_tripod: true,
+    }
+}
+
+/// Returns the upstream enum name for `FlightMode`.
+@budget(max_heap_allocs: 0)
+pub fn flight_mode_name(m: FlightMode) -> str {
+    match m {
+        .Creative => "CREATIVE",
+        .Default => "DEFAULT",
+    }
+}
+
+/// Parses an upstream `FlightMode` name (case-insensitive).
+@budget(max_heap_allocs: 0)
+pub fn flight_mode_from_str(s: str) -> Option<FlightMode> {
+    if str_eq_ascii_ci(s, "CREATIVE") { .Some(.Creative) }
+    else if str_eq_ascii_ci(s, "DEFAULT") { .Some(.Default) }
+    else { .None }
+}
+
+/// Cycles `FlightMode` in upstream enum declaration order.
+@budget(max_heap_allocs: 0)
+pub fn flight_mode_next(m: FlightMode) -> FlightMode {
+    match m {
+        .Creative => .Default,
+        .Default => .Creative,
+    }
+}
+
+/// Returns the upstream enum name for `Perspective`.
+@budget(max_heap_allocs: 0)
+pub fn perspective_name(p: Perspective) -> str {
+    match p {
+        .FirstPerson => "FIRST_PERSON",
+        .ThirdPerson => "THIRD_PERSON",
+        .ThirdPersonMirror => "THIRD_PERSON_MIRROR",
+        .Inside => "INSIDE",
+    }
+}
+
+/// Parses an upstream `Perspective` name (case-insensitive).
+@budget(max_heap_allocs: 0)
+pub fn perspective_from_str(s: str) -> Option<Perspective> {
+    if str_eq_ascii_ci(s, "FIRST_PERSON") { .Some(.FirstPerson) }
+    else if str_eq_ascii_ci(s, "THIRD_PERSON") { .Some(.ThirdPerson) }
+    else if str_eq_ascii_ci(s, "THIRD_PERSON_MIRROR") { .Some(.ThirdPersonMirror) }
+    else if str_eq_ascii_ci(s, "INSIDE") { .Some(.Inside) }
+    else { .None }
+}
+
+/// Cycles `Perspective` in upstream enum declaration order.
+@budget(max_heap_allocs: 0)
+pub fn perspective_next(p: Perspective) -> Perspective {
+    match p {
+        .FirstPerson => .ThirdPerson,
+        .ThirdPerson => .ThirdPersonMirror,
+        .ThirdPersonMirror => .Inside,
+        .Inside => .FirstPerson,
+    }
+}
+
+/// Returns the upstream enum name for `InteractionMode`.
+@budget(max_heap_allocs: 0)
+pub fn interaction_mode_name(m: InteractionMode) -> str {
+    match m {
+        .Camera => "CAMERA",
+        .Player => "PLAYER",
+    }
+}
+
+/// Parses an upstream `InteractionMode` name (case-insensitive).
+@budget(max_heap_allocs: 0)
+pub fn interaction_mode_from_str(s: str) -> Option<InteractionMode> {
+    if str_eq_ascii_ci(s, "CAMERA") { .Some(.Camera) }
+    else if str_eq_ascii_ci(s, "PLAYER") { .Some(.Player) }
+    else { .None }
+}
+
+/// Cycles `InteractionMode` in upstream enum declaration order.
+@budget(max_heap_allocs: 0)
+pub fn interaction_mode_next(m: InteractionMode) -> InteractionMode {
+    match m {
+        .Camera => .Player,
+        .Player => .Camera,
+    }
+}
+
+/// Returns the upstream enum name for `ServerRestriction`.
+@budget(max_heap_allocs: 0)
+pub fn server_restriction_name(m: ServerRestriction) -> str {
+    match m {
+        .None => "NONE",
+        .Whitelist => "WHITELIST",
+        .Blacklist => "BLACKLIST",
+    }
+}
+
+/// Parses an upstream `ServerRestriction` name (case-insensitive).
+@budget(max_heap_allocs: 0)
+pub fn server_restriction_from_str(s: str) -> Option<ServerRestriction> {
+    if str_eq_ascii_ci(s, "NONE") { .Some(.None) }
+    else if str_eq_ascii_ci(s, "WHITELIST") { .Some(.Whitelist) }
+    else if str_eq_ascii_ci(s, "BLACKLIST") { .Some(.Blacklist) }
+    else { .None }
+}
+
+/// Cycles `ServerRestriction` in upstream enum declaration order.
+@budget(max_heap_allocs: 0)
+pub fn server_restriction_next(m: ServerRestriction) -> ServerRestriction {
+    match m {
+        .None => .Whitelist,
+        .Whitelist => .Blacklist,
+        .Blacklist => .None,
+    }
+}
+
+/// Clamps an `i32` into `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Clamps a speed value into `[MIN_SPEED, MAX_SPEED]`, returning `DEFAULT_SPEED` if non-finite.
+@budget(max_heap_allocs: 0)
+pub fn sanitize_speed(v: f64) -> f64 {
+    if !std.f64.is_finite(v) {
+        return DEFAULT_SPEED
+    }
+    if v < MIN_SPEED { MIN_SPEED } else if v > MAX_SPEED { MAX_SPEED } else { v }
+}
+
+/// Converts a speed in `[0.0, 10.0]` to the `0..=1000` slider integer (rounded to nearest 0.01).
+@budget(max_heap_allocs: 0)
+pub fn speed_to_slider(v: f64) -> i32 {
+    let s: f64 = sanitize_speed(v)
+    clamp_i32(std.f64.floor(s * SLIDER_SCALE + 0.5f64).to_i32(), MIN_SPEED_SLIDER, MAX_SPEED_SLIDER)
+}
+
+/// Converts a `0..=1000` slider integer back to a speed in `[0.0, 10.0]`.
+@budget(max_heap_allocs: 0)
+pub fn speed_from_slider(v: i32) -> f64 {
+    clamp_i32(v, MIN_SPEED_SLIDER, MAX_SPEED_SLIDER).to_f64() / SLIDER_SCALE
+}
+
+/// Formats a speed value to 2 decimal places (for example `1.00`, `0.25`, `10.00`).
+pub fn format_speed_2dp(v: f64) -> str {
+    let cents: i32 = speed_to_slider(v)
+    let whole: i32 = cents / 100i32
+    let frac: i32 = cents % 100i32
+    if frac < 10i32 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+/// Formats a signed `f64` to 2 decimal places for status messages.
+pub fn format_f64_2dp(v: f64) -> str {
+    if !std.f64.is_finite(v) {
+        return "0.00"
+    }
+    let neg: bool = v < 0.0f64
+    let av: f64 = if neg { -v } else { v }
+    let capped: f64 = if av > 100_000_000.0f64 { 100_000_000.0f64 } else { av }
+    let cents: u64 = std.f64.floor(capped * 100.0f64 + 0.5f64).to_u64()
+    let whole: u64 = cents / 100u64
+    let frac: u64 = cents % 100u64
+    let sign: str = if neg && cents > 0u64 { "-" } else { "" }
+    if frac < 10u64 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+/// Substitutes the first `%01.2f`, `%.2f`, or `%s` in a localized speed template.
+pub fn format_speed_label(template: str, v: f64) -> str {
+    let num: str = format_speed_2dp(v)
+    if template.contains("%01.2f") {
+        replace_first(template, "%01.2f", num)
+    } else if template.contains("%.2f") {
+        replace_first(template, "%.2f", num)
+    } else if template.contains("%s") {
+        replace_first(template, "%s", num)
+    } else {
+        "${template} ${num}"
+    }
+}
+
+/// Substitutes the first `%s` in a localized message template with `arg`.
+pub fn format_one_arg(template: str, arg: str) -> str {
+    if template.contains("%s") {
+        replace_first(template, "%s", arg)
+    } else if template.contains(r"%1$s") {
+        replace_first(template, r"%1$s", arg)
+    } else {
+        template.clone()
+    }
+}
+
+priv fn replace_first(hay: str, needle: str, rep: str) -> str {
+    let idx_opt: Option<u64> = try { .Some(hay.find(needle)?) } catch { NotFound { .. } => .None }
+    let .Some(idx) = idx_opt else {
+        return hay.clone()
+    }
+    let out: str = hay[0u64..idx].clone()
+    out.push(rep)
+    let after: u64 = idx + needle.len()
+    if after < hay.len() {
+        out.push(hay[after..hay.len()])
+    }
+    out
+}
+
+/// Zero-allocation trimmed ASCII case-insensitive equality check.
+@budget(max_heap_allocs: 0)
+pub fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    let alo: u64 = 0u64
+    let ahi: u64 = a.len()
+    while alo < ahi && is_ascii_ws(a.byte(alo)) { alo += 1u64 }
+    while ahi > alo && is_ascii_ws(a.byte(ahi - 1u64)) { ahi -= 1u64 }
+    let blo: u64 = 0u64
+    let bhi: u64 = b.len()
+    while blo < bhi && is_ascii_ws(b.byte(blo)) { blo += 1u64 }
+    while bhi > blo && is_ascii_ws(b.byte(bhi - 1u64)) { bhi -= 1u64 }
+    if (ahi - alo) != (bhi - blo) {
+        return false
+    }
+    let n: u64 = ahi - alo
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = a.byte(alo + i)
+        let cb: u8 = b.byte(blo + i)
+        let la: u8 = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_control_byte(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Normalizes a `collision.whitelist.ids` entry, prepending `minecraft:` when no `:` is present.
+pub fn normalize_block_id(raw: str) -> str {
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return ""
+    }
+    if t.contains(":") {
+        t
+    } else {
+        "minecraft:${t}"
+    }
+}
+
+/// Returns `true` when `Initial Perspective` should check for block collision
+/// (upstream `ModConfigImpl.shouldCheckInitialCollision`).
+@budget(max_heap_allocs: 0)
+pub fn should_check_initial_collision(cfg: Config) -> bool {
+    cfg.always_check || !cfg.ignore_all
+}
+
+/// Returns `true` when block/entity interactions are blocked while controlling the camera.
+@budget(max_heap_allocs: 0)
+pub fn should_prevent_interactions(cfg: Config) -> bool {
+    !cfg.allow_interact
+}
+
+/// Returns `true` when interactions are enabled and sourced from the camera.
+@budget(max_heap_allocs: 0)
+pub fn allow_interactions_from_camera(cfg: Config) -> bool {
+    cfg.allow_interact && cfg.interaction_mode == .Camera
+}
+
+/// Returns `true` when interactions are enabled and sourced from the player body.
+@budget(max_heap_allocs: 0)
+pub fn allow_interactions_from_player(cfg: Config) -> bool {
+    cfg.allow_interact && cfg.interaction_mode == .Player
+}
+
+/// Returns `true` when Freecam is restricted on remote `server_ip` (empty `server_ip`
+/// denotes singleplayer or hosted LAN and is never restricted, matching upstream
+/// `Freecam.isRestrictedOnServer` and `ModConfigImpl.isRestrictedOnServer`).
+@budget(max_heap_allocs: 0)
+pub fn is_restricted_on_server(cfg: Config, server_ip: str) -> bool {
+    if server_ip.is_empty() {
+        return false
+    }
+    match cfg.server_mode {
+        .None => false,
+        .Whitelist => {
+            let i: u64 = 0u64
+            while i < cfg.server_whitelist.len() {
+                if str_eq_ascii_ci(cfg.server_whitelist[i], server_ip) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        .Blacklist => {
+            let i: u64 = 0u64
+            while i < cfg.server_blacklist.len() {
+                if str_eq_ascii_ci(cfg.server_blacklist[i], server_ip) {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+    }
+}
+
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn sanitize_str_vec(xs: [str], trim_items: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < xs.len() && out.len() < MAX_LIST_ENTRIES {
+        let item: str = if trim_items { xs[i].trim() } else { xs[i].clone() }
+        if !item.is_empty() && item.len() <= MAX_ENTRY_BYTES && !has_control_byte(item) {
+            out.push(move item)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Deep-clones a `Config`.
+pub fn clone_config(cfg: Config) -> Config {
+    Config {
+        flight_mode: cfg.flight_mode,
+        horizontal_speed: cfg.horizontal_speed,
+        vertical_speed: cfg.vertical_speed,
+        ignore_transparent: cfg.ignore_transparent,
+        ignore_openable: cfg.ignore_openable,
+        ignore_custom: cfg.ignore_custom,
+        whitelist_ids: clone_str_vec(cfg.whitelist_ids.view_of()),
+        whitelist_patterns: clone_str_vec(cfg.whitelist_patterns.view_of()),
+        ignore_all: cfg.ignore_all,
+        always_check: cfg.always_check,
+        perspective: cfg.perspective,
+        show_player: cfg.show_player,
+        show_hand: cfg.show_hand,
+        full_bright: cfg.full_bright,
+        show_submersion: cfg.show_submersion,
+        outline_player: cfg.outline_player,
+        disable_on_damage: cfg.disable_on_damage,
+        freeze_player: cfg.freeze_player,
+        allow_interact: cfg.allow_interact,
+        interaction_mode: cfg.interaction_mode,
+        server_mode: cfg.server_mode,
+        server_whitelist: clone_str_vec(cfg.server_whitelist.view_of()),
+        server_blacklist: clone_str_vec(cfg.server_blacklist.view_of()),
+        notify_freecam: cfg.notify_freecam,
+        notify_tripod: cfg.notify_tripod,
+    }
+}
+
+/// Returns a sanitized copy of `cfg` with speeds clamped to `[0.0, 10.0]` and lists bounded.
+pub fn sanitize_config(cfg: Config) -> Config {
+    Config {
+        flight_mode: cfg.flight_mode,
+        horizontal_speed: sanitize_speed(cfg.horizontal_speed),
+        vertical_speed: sanitize_speed(cfg.vertical_speed),
+        ignore_transparent: cfg.ignore_transparent,
+        ignore_openable: cfg.ignore_openable,
+        ignore_custom: cfg.ignore_custom,
+        whitelist_ids: sanitize_str_vec(cfg.whitelist_ids.view_of(), true),
+        whitelist_patterns: sanitize_str_vec(cfg.whitelist_patterns.view_of(), false),
+        ignore_all: cfg.ignore_all,
+        always_check: cfg.always_check,
+        perspective: cfg.perspective,
+        show_player: cfg.show_player,
+        show_hand: cfg.show_hand,
+        full_bright: cfg.full_bright,
+        show_submersion: cfg.show_submersion,
+        outline_player: cfg.outline_player,
+        disable_on_damage: cfg.disable_on_damage,
+        freeze_player: cfg.freeze_player,
+        allow_interact: cfg.allow_interact,
+        interaction_mode: cfg.interaction_mode,
+        server_mode: cfg.server_mode,
+        server_whitelist: sanitize_str_vec(cfg.server_whitelist.view_of(), true),
+        server_blacklist: sanitize_str_vec(cfg.server_blacklist.view_of(), true),
+        notify_freecam: cfg.notify_freecam,
+        notify_tripod: cfg.notify_tripod,
+    }
+}
+
+/// Returns `true` when every field of `cfg` matches upstream `ModConfigDTO` defaults.
+@budget(max_heap_allocs: 0)
+pub fn config_is_default(cfg: Config) -> bool {
+    cfg.flight_mode == .Default
+        && speed_to_slider(cfg.horizontal_speed) == DEFAULT_SPEED_SLIDER
+        && speed_to_slider(cfg.vertical_speed) == DEFAULT_SPEED_SLIDER
+        && !cfg.ignore_transparent
+        && !cfg.ignore_openable
+        && !cfg.ignore_custom
+        && cfg.whitelist_ids.is_empty()
+        && cfg.whitelist_patterns.is_empty()
+        && cfg.ignore_all
+        && !cfg.always_check
+        && cfg.perspective == .Inside
+        && cfg.show_player
+        && !cfg.show_hand
+        && !cfg.full_bright
+        && !cfg.show_submersion
+        && !cfg.outline_player
+        && cfg.disable_on_damage
+        && !cfg.freeze_player
+        && !cfg.allow_interact
+        && cfg.interaction_mode == .Camera
+        && cfg.server_mode == .None
+        && cfg.server_whitelist.is_empty()
+        && cfg.server_blacklist.is_empty()
+        && cfg.notify_freecam
+        && cfg.notify_tripod
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding / decoding (string lists for `.bcfg` + upstream `ModConfigDTO`)
+// ---------------------------------------------------------------------------
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\r' {
+            b.push_str("\\r")
+        } else if c == '\t' {
+            b.push_str("\\t")
+        } else if c >= 0x20u8 && c != 0x7Fu8 {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    b.push_byte('"')
+}
+
+/// Encodes a slice of strings as a compact JSON string array (safe for regexes and colons).
+pub fn encode_str_list_json(xs: [str]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < xs.len() && written < MAX_LIST_ENTRIES {
+        if xs[i].len() <= MAX_ENTRY_BYTES && !has_control_byte(xs[i]) {
+            if b.len() + xs[i].len() * 2u64 + 8u64 > MAX_CFG_RAW_BYTES {
+                break
+            }
+            if written > 0u64 {
+                b.push_byte(',')
+            }
+            push_json_str(mut b, xs[i])
+            written += 1u64
+        }
+        i += 1u64
+    }
+    b.push_byte(']')
+    try { b.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+priv struct JsonReader {
+    priv src: str
+    priv pos: u64
+    priv depth: u32
+}
+
+priv fn jr_skip_ws(mut r: JsonReader) {
+    while r.pos < r.src.len() && is_ascii_ws(r.src.byte(r.pos)) {
+        r.pos += 1u64
+    }
+}
+
+priv fn jr_hex_val(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a' + 10u8).to_u32()) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A' + 10u8).to_u32()) }
+    else { .None }
+}
+
+priv fn jr_push_utf8(mut b: std.bytes.Bytes, cp: u32) -> bool {
+    if cp <= 0x7Fu32 {
+        b.push_byte(cp.to_u8())
+        true
+    } else if cp <= 0x7FFu32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        true
+    } else if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+        false
+    } else if cp <= 0xFFFFu32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        true
+    } else {
+        false
+    }
+}
+
+priv fn jr_read_string(mut r: JsonReader) -> Option<str> {
+    jr_skip_ws(mut r)
+    if r.pos >= r.src.len() || r.src.byte(r.pos) != '"' {
+        return .None
+    }
+    r.pos += 1u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    while r.pos < r.src.len() {
+        let c: u8 = r.src.byte(r.pos)
+        r.pos += 1u64
+        if c == '"' {
+            return try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+        }
+        if c < 0x20u8 {
+            return .None
+        }
+        if c == '\\' {
+            if r.pos >= r.src.len() { return .None }
+            let e: u8 = r.src.byte(r.pos)
+            r.pos += 1u64
+            if e == '"' { b.push_byte('"') }
+            else if e == '\\' { b.push_byte('\\') }
+            else if e == '/' { b.push_byte('/') }
+            else if e == 'b' { b.push_byte(8u8) }
+            else if e == 'f' { b.push_byte(12u8) }
+            else if e == 'n' { b.push_byte('\n') }
+            else if e == 'r' { b.push_byte('\r') }
+            else if e == 't' { b.push_byte('\t') }
+            else if e == 'u' {
+                if r.pos + 4u64 > r.src.len() { return .None }
+                let .Some(h0) = jr_hex_val(r.src.byte(r.pos)) else { return .None }
+                let .Some(h1) = jr_hex_val(r.src.byte(r.pos + 1u64)) else { return .None }
+                let .Some(h2) = jr_hex_val(r.src.byte(r.pos + 2u64)) else { return .None }
+                let .Some(h3) = jr_hex_val(r.src.byte(r.pos + 3u64)) else { return .None }
+                r.pos += 4u64
+                let cp: u32 = (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+                if !jr_push_utf8(mut b, cp) { return .None }
+            } else {
+                return .None
+            }
+        } else {
+            b.push_byte(c)
+        }
+        if b.len() > MAX_CFG_RAW_BYTES {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn jr_match_lit(r: JsonReader, lit: str) -> bool {
+    if r.pos + lit.len() > r.src.len() { return false }
+    let i: u64 = 0u64
+    while i < lit.len() {
+        if r.src.byte(r.pos + i) != lit.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn jr_read_bool(mut r: JsonReader) -> Option<bool> {
+    jr_skip_ws(mut r)
+    if jr_match_lit(r, "true") {
+        r.pos += 4u64
+        return .Some(true)
+    }
+    if jr_match_lit(r, "false") {
+        r.pos += 5u64
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn jr_read_f64(mut r: JsonReader) -> Option<f64> {
+    jr_skip_ws(mut r)
+    let start: u64 = r.pos
+    while r.pos < r.src.len() {
+        let c: u8 = r.src.byte(r.pos)
+        let ok: bool = (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E'
+        if !ok { break }
+        r.pos += 1u64
+    }
+    if r.pos == start || r.pos - start > 64u64 {
+        return .None
+    }
+    let tok: str = r.src[start..r.pos].clone()
+    let v: f64 = try { std.num.parse_f64(tok)? } catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn jr_skip_value(mut r: JsonReader) -> bool {
+    if r.depth >= 16u32 { return false }
+    jr_skip_ws(mut r)
+    if r.pos >= r.src.len() { return false }
+    let c: u8 = r.src.byte(r.pos)
+    if c == '"' {
+        return jr_read_string(mut r).is_some()
+    }
+    if c == '{' {
+        r.pos += 1u64
+        r.depth += 1u32
+        jr_skip_ws(mut r)
+        if r.pos < r.src.len() && r.src.byte(r.pos) == '}' {
+            r.pos += 1u64; r.depth -= 1u32; return true
+        }
+        while r.pos < r.src.len() {
+            if jr_read_string(mut r).is_none() { r.depth -= 1u32; return false }
+            jr_skip_ws(mut r)
+            if r.pos >= r.src.len() || r.src.byte(r.pos) != ':' { r.depth -= 1u32; return false }
+            r.pos += 1u64
+            if !jr_skip_value(mut r) { r.depth -= 1u32; return false }
+            jr_skip_ws(mut r)
+            if r.pos >= r.src.len() { r.depth -= 1u32; return false }
+            let sep: u8 = r.src.byte(r.pos)
+            r.pos += 1u64
+            if sep == '}' { r.depth -= 1u32; return true }
+            if sep != ',' { r.depth -= 1u32; return false }
+        }
+        r.depth -= 1u32
+        return false
+    }
+    if c == '[' {
+        r.pos += 1u64
+        r.depth += 1u32
+        jr_skip_ws(mut r)
+        if r.pos < r.src.len() && r.src.byte(r.pos) == ']' {
+            r.pos += 1u64; r.depth -= 1u32; return true
+        }
+        while r.pos < r.src.len() {
+            if !jr_skip_value(mut r) { r.depth -= 1u32; return false }
+            jr_skip_ws(mut r)
+            if r.pos >= r.src.len() { r.depth -= 1u32; return false }
+            let sep: u8 = r.src.byte(r.pos)
+            r.pos += 1u64
+            if sep == ']' { r.depth -= 1u32; return true }
+            if sep != ',' { r.depth -= 1u32; return false }
+        }
+        r.depth -= 1u32
+        return false
+    }
+    if c == 't' || c == 'f' {
+        return jr_read_bool(mut r).is_some()
+    }
+    if c == 'n' && jr_match_lit(r, "null") {
+        r.pos += 4u64
+        return true
+    }
+    jr_read_f64(mut r).is_some()
+}
+
+priv fn jr_read_str_array(mut r: JsonReader, trim_items: bool) -> Option<Vec<str>> {
+    jr_skip_ws(mut r)
+    if r.pos >= r.src.len() || r.src.byte(r.pos) != '[' {
+        return .None
+    }
+    r.pos += 1u64
+    let out: Vec<str> = Vec.new<str>()
+    jr_skip_ws(mut r)
+    if r.pos < r.src.len() && r.src.byte(r.pos) == ']' {
+        r.pos += 1u64
+        return .Some(move out)
+    }
+    while r.pos < r.src.len() {
+        let .Some(s) = jr_read_string(mut r) else {
+            return .None
+        }
+        let item: str = if trim_items { s.trim() } else { s }
+        if !item.is_empty() && item.len() <= MAX_ENTRY_BYTES && !has_control_byte(item) && out.len() < MAX_LIST_ENTRIES {
+            out.push(move item)
+        }
+        jr_skip_ws(mut r)
+        if r.pos >= r.src.len() { return .None }
+        let sep: u8 = r.src.byte(r.pos)
+        r.pos += 1u64
+        if sep == ']' { return .Some(move out) }
+        if sep != ',' { return .None }
+    }
+    .None
+}
+
+/// Decodes a JSON string array written by `encode_str_list_json`. Returns an empty
+/// list on malformed or oversized input without trapping.
+pub fn decode_str_list_json(raw: str, trim_items: bool) -> Vec<str> {
+    if raw.is_empty() || raw.len() > MAX_CFG_RAW_BYTES {
+        return Vec.new<str>()
+    }
+    let r: JsonReader = JsonReader { src: raw.clone(), pos: 0u64, depth: 0u32 }
+    let .Some(xs) = jr_read_str_array(mut r, trim_items) else {
+        return Vec.new<str>()
+    }
+    jr_skip_ws(mut r)
+    if r.pos != r.src.len() {
+        return Vec.new<str>()
+    }
+    xs
+}
+
+priv fn jr_apply_bool(mut r: JsonReader, mut dst: bool) -> bool {
+    let saved: u64 = r.pos
+    if jr_read_bool(mut r) is .Some(v) {
+        dst = v
+        return true
+    }
+    r.pos = saved
+    jr_skip_value(mut r)
+}
+
+priv fn jr_apply_speed(mut r: JsonReader, mut dst: f64) -> bool {
+    let saved: u64 = r.pos
+    if jr_read_f64(mut r) is .Some(v) {
+        dst = sanitize_speed(v)
+        return true
+    }
+    r.pos = saved
+    jr_skip_value(mut r)
+}
+
+priv fn jr_parse_whitelist_obj(mut r: JsonReader, mut cfg: Config) -> bool {
+    jr_skip_ws(mut r)
+    if r.pos >= r.src.len() || r.src.byte(r.pos) != '{' { return jr_skip_value(mut r) }
+    r.pos += 1u64
+    jr_skip_ws(mut r)
+    if r.pos < r.src.len() && r.src.byte(r.pos) == '}' { r.pos += 1u64; return true }
+    while r.pos < r.src.len() {
+        let .Some(k) = jr_read_string(mut r) else { return false }
+        jr_skip_ws(mut r)
+        if r.pos >= r.src.len() || r.src.byte(r.pos) != ':' { return false }
+        r.pos += 1u64
+        let saved: u64 = r.pos
+        let ok: bool = if k == "ids" {
+            if jr_read_str_array(mut r, true) is .Some(xs) { cfg.whitelist_ids = move xs; true }
+            else { r.pos = saved; jr_skip_value(mut r) }
+        } else if k == "patterns" {
+            if jr_read_str_array(mut r, false) is .Some(xs) { cfg.whitelist_patterns = move xs; true }
+            else { r.pos = saved; jr_skip_value(mut r) }
+        } else {
+            jr_skip_value(mut r)
+        }
+        if !ok { return false }
+        jr_skip_ws(mut r)
+        if r.pos >= r.src.len() { return false }
+        let sep: u8 = r.src.byte(r.pos); r.pos += 1u64
+        if sep == '}' { return true }
+        if sep != ',' { return false }
+    }
+    false
+}
+
+priv fn jr_parse_section(mut r: JsonReader, sec: str, mut cfg: Config) -> bool {
+    jr_skip_ws(mut r)
+    if r.pos >= r.src.len() || r.src.byte(r.pos) != '{' { return jr_skip_value(mut r) }
+    r.pos += 1u64
+    jr_skip_ws(mut r)
+    if r.pos < r.src.len() && r.src.byte(r.pos) == '}' { r.pos += 1u64; return true }
+    while r.pos < r.src.len() {
+        let .Some(k) = jr_read_string(mut r) else { return false }
+        jr_skip_ws(mut r)
+        if r.pos >= r.src.len() || r.src.byte(r.pos) != ':' { return false }
+        r.pos += 1u64
+        let saved: u64 = r.pos
+        let ok: bool = if sec == "movement" {
+            if k == "flightMode" {
+                if jr_read_string(mut r) is .Some(s) {
+                    if flight_mode_from_str(s) is .Some(m) { cfg.flight_mode = m }
+                    true
+                } else { r.pos = saved; jr_skip_value(mut r) }
+            } else if k == "horizontalSpeed" { jr_apply_speed(mut r, mut cfg.horizontal_speed) }
+            else if k == "verticalSpeed" { jr_apply_speed(mut r, mut cfg.vertical_speed) }
+            else { jr_skip_value(mut r) }
+        } else if sec == "collision" {
+            if k == "ignoreTransparent" { jr_apply_bool(mut r, mut cfg.ignore_transparent) }
+            else if k == "ignoreOpenable" { jr_apply_bool(mut r, mut cfg.ignore_openable) }
+            else if k == "ignoreCustom" { jr_apply_bool(mut r, mut cfg.ignore_custom) }
+            else if k == "ignoreAll" { jr_apply_bool(mut r, mut cfg.ignore_all) }
+            else if k == "alwaysCheck" { jr_apply_bool(mut r, mut cfg.always_check) }
+            else if k == "whitelist" { jr_parse_whitelist_obj(mut r, mut cfg) }
+            else { jr_skip_value(mut r) }
+        } else if sec == "visual" {
+            if k == "perspective" {
+                if jr_read_string(mut r) is .Some(s) {
+                    if perspective_from_str(s) is .Some(p) { cfg.perspective = p }
+                    true
+                } else { r.pos = saved; jr_skip_value(mut r) }
+            } else if k == "showPlayer" { jr_apply_bool(mut r, mut cfg.show_player) }
+            else if k == "showHand" { jr_apply_bool(mut r, mut cfg.show_hand) }
+            else if k == "fullBright" { jr_apply_bool(mut r, mut cfg.full_bright) }
+            else if k == "showSubmersion" { jr_apply_bool(mut r, mut cfg.show_submersion) }
+            else if k == "outlinePlayer" { jr_apply_bool(mut r, mut cfg.outline_player) }
+            else { jr_skip_value(mut r) }
+        } else if sec == "utility" {
+            if k == "disableOnDamage" { jr_apply_bool(mut r, mut cfg.disable_on_damage) }
+            else if k == "freezePlayer" { jr_apply_bool(mut r, mut cfg.freeze_player) }
+            else if k == "allowInteract" { jr_apply_bool(mut r, mut cfg.allow_interact) }
+            else if k == "interactionMode" {
+                if jr_read_string(mut r) is .Some(s) {
+                    if interaction_mode_from_str(s) is .Some(m) { cfg.interaction_mode = m }
+                    true
+                } else { r.pos = saved; jr_skip_value(mut r) }
+            } else { jr_skip_value(mut r) }
+        } else if sec == "servers" {
+            if k == "mode" {
+                if jr_read_string(mut r) is .Some(s) {
+                    if server_restriction_from_str(s) is .Some(m) { cfg.server_mode = m }
+                    true
+                } else { r.pos = saved; jr_skip_value(mut r) }
+            } else if k == "whitelist" {
+                if jr_read_str_array(mut r, true) is .Some(xs) { cfg.server_whitelist = move xs; true }
+                else { r.pos = saved; jr_skip_value(mut r) }
+            } else if k == "blacklist" {
+                if jr_read_str_array(mut r, true) is .Some(xs) { cfg.server_blacklist = move xs; true }
+                else { r.pos = saved; jr_skip_value(mut r) }
+            } else { jr_skip_value(mut r) }
+        } else if sec == "notification" {
+            if k == "notifyFreecam" { jr_apply_bool(mut r, mut cfg.notify_freecam) }
+            else if k == "notifyTripod" { jr_apply_bool(mut r, mut cfg.notify_tripod) }
+            else { jr_skip_value(mut r) }
+        } else {
+            jr_skip_value(mut r)
+        }
+        if !ok { return false }
+        jr_skip_ws(mut r)
+        if r.pos >= r.src.len() { return false }
+        let sep: u8 = r.src.byte(r.pos); r.pos += 1u64
+        if sep == '}' { return true }
+        if sep != ',' { return false }
+    }
+    false
+}
+
+/// Parses an upstream `ModConfigDTO` JSON document, ignoring unknown fields and
+/// keeping defaults for omitted or wrong-typed fields. Returns `.None` on invalid JSON.
+pub fn parse_config_json(raw: str) -> Option<Config> {
+    if raw.len() > MAX_JSON_BYTES {
+        return .None
+    }
+    let cfg: Config = Config.defaults()
+    let r: JsonReader = JsonReader { src: raw.clone(), pos: 0u64, depth: 0u32 }
+    jr_skip_ws(mut r)
+    if r.pos >= r.src.len() || r.src.byte(r.pos) != '{' {
+        return .None
+    }
+    r.pos += 1u64
+    jr_skip_ws(mut r)
+    if r.pos < r.src.len() && r.src.byte(r.pos) == '}' {
+        r.pos += 1u64
+        jr_skip_ws(mut r)
+        return if r.pos == r.src.len() { .Some(move cfg) } else { .None }
+    }
+    while r.pos < r.src.len() {
+        let .Some(k) = jr_read_string(mut r) else { return .None }
+        jr_skip_ws(mut r)
+        if r.pos >= r.src.len() || r.src.byte(r.pos) != ':' { return .None }
+        r.pos += 1u64
+        if !jr_parse_section(mut r, k, mut cfg) { return .None }
+        jr_skip_ws(mut r)
+        if r.pos >= r.src.len() { return .None }
+        let sep: u8 = r.src.byte(r.pos); r.pos += 1u64
+        if sep == '}' {
+            jr_skip_ws(mut r)
+            return if r.pos == r.src.len() { .Some(sanitize_config(cfg)) } else { .None }
+        }
+        if sep != ',' { return .None }
+    }
+    .None
+}
+
+priv fn bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Encodes `cfg` as a JSON object matching upstream `ModConfigDTO` (`freecam.json`).
+pub fn encode_config_json(cfg: Config) -> str {
+    let s: Config = sanitize_config(cfg)
+    let fm: str = flight_mode_name(s.flight_mode)
+    let hs: str = format_speed_2dp(s.horizontal_speed)
+    let vs: str = format_speed_2dp(s.vertical_speed)
+    let ids: str = encode_str_list_json(s.whitelist_ids.view_of())
+    let pats: str = encode_str_list_json(s.whitelist_patterns.view_of())
+    let persp: str = perspective_name(s.perspective)
+    let im: str = interaction_mode_name(s.interaction_mode)
+    let sm: str = server_restriction_name(s.server_mode)
+    let swl: str = encode_str_list_json(s.server_whitelist.view_of())
+    let sbl: str = encode_str_list_json(s.server_blacklist.view_of())
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"movement\":{\"flightMode\":\"")
+    b.push_str(fm)
+    b.push_str("\",\"horizontalSpeed\":")
+    b.push_str(hs)
+    b.push_str(",\"verticalSpeed\":")
+    b.push_str(vs)
+    b.push_str("},\"collision\":{\"ignoreTransparent\":")
+    b.push_str(bool_str(s.ignore_transparent))
+    b.push_str(",\"ignoreOpenable\":")
+    b.push_str(bool_str(s.ignore_openable))
+    b.push_str(",\"ignoreCustom\":")
+    b.push_str(bool_str(s.ignore_custom))
+    b.push_str(",\"whitelist\":{\"ids\":")
+    b.push_str(ids)
+    b.push_str(",\"patterns\":")
+    b.push_str(pats)
+    b.push_str("},\"ignoreAll\":")
+    b.push_str(bool_str(s.ignore_all))
+    b.push_str(",\"alwaysCheck\":")
+    b.push_str(bool_str(s.always_check))
+    b.push_str("},\"visual\":{\"perspective\":\"")
+    b.push_str(persp)
+    b.push_str("\",\"showPlayer\":")
+    b.push_str(bool_str(s.show_player))
+    b.push_str(",\"showHand\":")
+    b.push_str(bool_str(s.show_hand))
+    b.push_str(",\"fullBright\":")
+    b.push_str(bool_str(s.full_bright))
+    b.push_str(",\"showSubmersion\":")
+    b.push_str(bool_str(s.show_submersion))
+    b.push_str(",\"outlinePlayer\":")
+    b.push_str(bool_str(s.outline_player))
+    b.push_str("},\"utility\":{\"disableOnDamage\":")
+    b.push_str(bool_str(s.disable_on_damage))
+    b.push_str(",\"freezePlayer\":")
+    b.push_str(bool_str(s.freeze_player))
+    b.push_str(",\"allowInteract\":")
+    b.push_str(bool_str(s.allow_interact))
+    b.push_str(",\"interactionMode\":\"")
+    b.push_str(im)
+    b.push_str("\"},\"servers\":{\"mode\":\"")
+    b.push_str(sm)
+    b.push_str("\",\"whitelist\":")
+    b.push_str(swl)
+    b.push_str(",\"blacklist\":")
+    b.push_str(sbl)
+    b.push_str("},\"notification\":{\"notifyFreecam\":")
+    b.push_str(bool_str(s.notify_freecam))
+    b.push_str(",\"notifyTripod\":")
+    b.push_str(bool_str(s.notify_tripod))
+    b.push_str("}}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+// ---------------------------------------------------------------------------
+// `.bcfg` persistence & localization
+// ---------------------------------------------------------------------------
+
+priv fn parse_bool_cfg(raw: str, fallback: bool) -> bool {
+    if str_eq_ascii_ci(raw, "true") || str_eq_ascii_ci(raw, "1") { true }
+    else if str_eq_ascii_ci(raw, "false") || str_eq_ascii_ci(raw, "0") { false }
+    else { fallback }
+}
+
+priv fn parse_speed_cfg(raw: str, fallback: f64) -> f64 {
+    let t: str = raw.trim()
+    if t.is_empty() || t.len() > 64u64 {
+        return fallback
+    }
+    let v: f64 = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return fallback }
+    if !std.f64.is_finite(v) { fallback } else { sanitize_speed(v) }
+}
+
+/// Loads `Config` from `<game_dir>/config/freecam.bcfg` via `marrow.Save.cfg_get`,
+/// falling back cleanly to upstream defaults for missing or malformed entries.
+pub fn load_config() -> Config needs { marrow.Save } {
+    let cfg: Config = Config.defaults()
+    if flight_mode_from_str(marrow.Save.cfg_get(CFG_FLIGHT_MODE, "DEFAULT")) is .Some(m) {
+        cfg.flight_mode = m
+    }
+    cfg.horizontal_speed = parse_speed_cfg(marrow.Save.cfg_get(CFG_HORIZONTAL_SPEED, "1.00"), DEFAULT_SPEED)
+    cfg.vertical_speed = parse_speed_cfg(marrow.Save.cfg_get(CFG_VERTICAL_SPEED, "1.00"), DEFAULT_SPEED)
+    cfg.ignore_transparent = parse_bool_cfg(marrow.Save.cfg_get(CFG_IGNORE_TRANSPARENT, "false"), false)
+    cfg.ignore_openable = parse_bool_cfg(marrow.Save.cfg_get(CFG_IGNORE_OPENABLE, "false"), false)
+    cfg.ignore_custom = parse_bool_cfg(marrow.Save.cfg_get(CFG_IGNORE_CUSTOM, "false"), false)
+    cfg.whitelist_ids = decode_str_list_json(marrow.Save.cfg_get(CFG_WHITELIST_IDS, "[]"), true)
+    cfg.whitelist_patterns = decode_str_list_json(marrow.Save.cfg_get(CFG_WHITELIST_PATTERNS, "[]"), false)
+    cfg.ignore_all = parse_bool_cfg(marrow.Save.cfg_get(CFG_IGNORE_ALL, "true"), true)
+    cfg.always_check = parse_bool_cfg(marrow.Save.cfg_get(CFG_ALWAYS_CHECK, "false"), false)
+    if perspective_from_str(marrow.Save.cfg_get(CFG_PERSPECTIVE, "INSIDE")) is .Some(p) {
+        cfg.perspective = p
+    }
+    cfg.show_player = parse_bool_cfg(marrow.Save.cfg_get(CFG_SHOW_PLAYER, "true"), true)
+    cfg.show_hand = parse_bool_cfg(marrow.Save.cfg_get(CFG_SHOW_HAND, "false"), false)
+    cfg.full_bright = parse_bool_cfg(marrow.Save.cfg_get(CFG_FULL_BRIGHT, "false"), false)
+    cfg.show_submersion = parse_bool_cfg(marrow.Save.cfg_get(CFG_SHOW_SUBMERSION, "false"), false)
+    cfg.outline_player = parse_bool_cfg(marrow.Save.cfg_get(CFG_OUTLINE_PLAYER, "false"), false)
+    cfg.disable_on_damage = parse_bool_cfg(marrow.Save.cfg_get(CFG_DISABLE_ON_DAMAGE, "true"), true)
+    cfg.freeze_player = parse_bool_cfg(marrow.Save.cfg_get(CFG_FREEZE_PLAYER, "false"), false)
+    cfg.allow_interact = parse_bool_cfg(marrow.Save.cfg_get(CFG_ALLOW_INTERACT, "false"), false)
+    if interaction_mode_from_str(marrow.Save.cfg_get(CFG_INTERACTION_MODE, "CAMERA")) is .Some(im) {
+        cfg.interaction_mode = im
+    }
+    if server_restriction_from_str(marrow.Save.cfg_get(CFG_SERVERS_MODE, "NONE")) is .Some(sm) {
+        cfg.server_mode = sm
+    }
+    cfg.server_whitelist = decode_str_list_json(marrow.Save.cfg_get(CFG_SERVERS_WHITELIST, "[]"), true)
+    cfg.server_blacklist = decode_str_list_json(marrow.Save.cfg_get(CFG_SERVERS_BLACKLIST, "[]"), true)
+    cfg.notify_freecam = parse_bool_cfg(marrow.Save.cfg_get(CFG_NOTIFY_FREECAM, "true"), true)
+    cfg.notify_tripod = parse_bool_cfg(marrow.Save.cfg_get(CFG_NOTIFY_TRIPOD, "true"), true)
+    sanitize_config(cfg)
+}
+
+/// Persists all 25 sanitized `Config` fields into `<game_dir>/config/freecam.bcfg`.
+pub fn save_config(cfg: Config) needs { marrow.Save } {
+    let s: Config = sanitize_config(cfg)
+    marrow.Save.cfg_set(CFG_FLIGHT_MODE, flight_mode_name(s.flight_mode))
+    marrow.Save.cfg_set(CFG_HORIZONTAL_SPEED, format_speed_2dp(s.horizontal_speed))
+    marrow.Save.cfg_set(CFG_VERTICAL_SPEED, format_speed_2dp(s.vertical_speed))
+    marrow.Save.cfg_set(CFG_IGNORE_TRANSPARENT, bool_str(s.ignore_transparent))
+    marrow.Save.cfg_set(CFG_IGNORE_OPENABLE, bool_str(s.ignore_openable))
+    marrow.Save.cfg_set(CFG_IGNORE_CUSTOM, bool_str(s.ignore_custom))
+    marrow.Save.cfg_set(CFG_WHITELIST_IDS, encode_str_list_json(s.whitelist_ids.view_of()))
+    marrow.Save.cfg_set(CFG_WHITELIST_PATTERNS, encode_str_list_json(s.whitelist_patterns.view_of()))
+    marrow.Save.cfg_set(CFG_IGNORE_ALL, bool_str(s.ignore_all))
+    marrow.Save.cfg_set(CFG_ALWAYS_CHECK, bool_str(s.always_check))
+    marrow.Save.cfg_set(CFG_PERSPECTIVE, perspective_name(s.perspective))
+    marrow.Save.cfg_set(CFG_SHOW_PLAYER, bool_str(s.show_player))
+    marrow.Save.cfg_set(CFG_SHOW_HAND, bool_str(s.show_hand))
+    marrow.Save.cfg_set(CFG_FULL_BRIGHT, bool_str(s.full_bright))
+    marrow.Save.cfg_set(CFG_SHOW_SUBMERSION, bool_str(s.show_submersion))
+    marrow.Save.cfg_set(CFG_OUTLINE_PLAYER, bool_str(s.outline_player))
+    marrow.Save.cfg_set(CFG_DISABLE_ON_DAMAGE, bool_str(s.disable_on_damage))
+    marrow.Save.cfg_set(CFG_FREEZE_PLAYER, bool_str(s.freeze_player))
+    marrow.Save.cfg_set(CFG_ALLOW_INTERACT, bool_str(s.allow_interact))
+    marrow.Save.cfg_set(CFG_INTERACTION_MODE, interaction_mode_name(s.interaction_mode))
+    marrow.Save.cfg_set(CFG_SERVERS_MODE, server_restriction_name(s.server_mode))
+    marrow.Save.cfg_set(CFG_SERVERS_WHITELIST, encode_str_list_json(s.server_whitelist.view_of()))
+    marrow.Save.cfg_set(CFG_SERVERS_BLACKLIST, encode_str_list_json(s.server_blacklist.view_of()))
+    marrow.Save.cfg_set(CFG_NOTIFY_FREECAM, bool_str(s.notify_freecam))
+    marrow.Save.cfg_set(CFG_NOTIFY_TRIPOD, bool_str(s.notify_tripod))
+}
+
+/// Resolves a translation key via `marrow.Assets.localize`, returning `fallback` when absent.
+pub fn localize_or(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 512] = [0u8; 512]
+    let kh: u64 = prim.id_hash_full(key)
+    let n: u32 = marrow.Assets.localize(kh, mut buf)
+    if n == 0u32 || n > 512u32 {
+        return fallback.clone()
+    }
+    try {
+        std.text.from_utf8_slice(buf[0u64..n.to_u64()])?
+    } catch {
+        std.Malformed { .. } => fallback.clone(),
+    }
+}

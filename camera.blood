@@ -1,0 +1,575 @@
+namespace freecam
+
+// Pure-Blood `FreecamPosition`, `Motion`, and `FreeCamera` physics matching
+// upstream `MinecraftFreecam/Freecam` `v1.6.1` and Minecraft `26.4.1`
+// (`Avatar.POSES[SWIMMING]`: `0.6 x 0.6`, eye height `0.4`; `Player.travel`
+// vertical flying drag `0.6`; `LivingEntity.travelInAir` horizontal drag `0.91`).
+
+/// `Pose.SWIMMING` bounding-box width (verified in `26.4.1` `Avatar.<clinit>`).
+pub const SWIMMING_BB_WIDTH: f64 = 0.6f64
+/// `Pose.SWIMMING` bounding-box height (verified in `26.4.1` `Avatar.<clinit>`).
+pub const SWIMMING_BB_HEIGHT: f64 = 0.6f64
+/// `Pose.SWIMMING` eye height (verified in `26.4.1` `Avatar.<clinit>`).
+pub const SWIMMING_EYE_HEIGHT: f64 = 0.4f64
+/// Default standing player eye height (`Avatar.DEFAULT_EYE_HEIGHT`).
+pub const DEFAULT_STANDING_EYE_HEIGHT: f64 = 1.62f64
+/// `sin(45 deg)` diagonal speed multiplier (upstream `Motion.DIAGONAL_MULTIPLIER`).
+pub const DIAGONAL_MULTIPLIER: f64 = 0.7071067811865476f64
+/// Sprint multiplier in `FlightMode.Default` (upstream `Motion.doMotion`).
+pub const DEFAULT_SPRINT_MULT: f64 = 1.5f64
+/// Sprint multiplier in `FlightMode.Creative` (upstream `LivingEntityMixin`).
+pub const CREATIVE_SPRINT_MULT: f64 = 2.0f64
+/// Vanilla `LivingEntity.travelInAir` horizontal air drag (`0.91f`).
+pub const CREATIVE_AIR_DRAG_XZ: f64 = 0.9100000262260437f64
+/// Vanilla `Player.travel` flying vertical drag (`0.6d`).
+pub const CREATIVE_FLY_DRAG_Y: f64 = 0.6f64
+/// Vanilla `LivingEntity.aiStep` minimum velocity snap-to-zero threshold.
+pub const VELOCITY_STOP_EPS: f64 = 0.003f64
+/// Upstream `FreeCamera.applyInput` move-vector scale (`0.98f`).
+pub const INPUT_VECTOR_SCALE: f64 = 0.9800000190734863f64
+/// Forward offset for `Perspective.FirstPerson` (`+0.4` blocks).
+pub const PERSPECTIVE_FIRST_PERSON_DIST: f64 = 0.4f64
+/// Backward offset for `Perspective.ThirdPerson` / `ThirdPersonMirror` (`-4.0` blocks).
+pub const PERSPECTIVE_THIRD_PERSON_DIST: f64 = -4.0f64
+/// Step increment for `moveForwardUntilCollision` (`0.1` blocks).
+pub const PERSPECTIVE_STEP: f64 = 0.1f64
+/// Vanilla `Entity.turn` cursor-delta-to-degrees factor (`0.15f`).
+pub const ENTITY_TURN_SCALE: f64 = 0.15f64
+
+priv const DEG_TO_RAD: f64 = 0.017453292519943295f64
+
+/// Camera position (in `Pose.SWIMMING` feet coordinates) and orientation in degrees.
+@derive(Copy, Eq)
+pub struct FreecamPosition {
+    /// World X coordinate.
+    pub x: f64
+    /// World Y coordinate (feet of the `0.6 x 0.6` swimming box; eye is `y + 0.4`).
+    pub y: f64
+    /// World Z coordinate.
+    pub z: f64
+    /// Yaw angle in degrees (Minecraft convention: `0` = `+Z`, `-90` = `+X`).
+    pub yaw: f32
+    /// Pitch angle in degrees (`-90` straight up, `+90` straight down).
+    pub pitch: f32
+}
+
+/// Returns a zeroed `FreecamPosition`.
+@budget(max_heap_allocs: 0)
+pub fn freecam_pos_zero() -> FreecamPosition {
+    FreecamPosition { x: 0.0f64, y: 0.0f64, z: 0.0f64, yaw: 0.0f32, pitch: 0.0f32 }
+}
+
+/// Returns `true` when every coordinate and angle in `p` is finite.
+@budget(max_heap_allocs: 0)
+pub fn freecam_pos_is_finite(p: FreecamPosition) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+        && std.f32.is_finite(p.yaw) && std.f32.is_finite(p.pitch)
+}
+
+/// Clamps pitch to `[-90.0, 90.0]` degrees (returns `0.0` if non-finite).
+@budget(max_heap_allocs: 0)
+pub fn clamp_pitch(pitch: f32) -> f32 {
+    if !std.f32.is_finite(pitch) { 0.0f32 }
+    else if pitch < -90.0f32 { -90.0f32 }
+    else if pitch > 90.0f32 { 90.0f32 }
+    else { pitch }
+}
+
+/// Converts a player's feet `y` and current `eye_height` into `Pose.SWIMMING` feet `y`
+/// so the camera eye height stays identical on entry (upstream `FreecamPosition.getSwimmingY`).
+@budget(max_heap_allocs: 0)
+pub fn swimming_y_for_eye(entity_y: f64, eye_height: f64) -> f64 {
+    let eh: f64 = if std.f64.is_finite(eye_height) && eye_height >= 0.0f64 {
+        eye_height
+    } else {
+        DEFAULT_STANDING_EYE_HEIGHT
+    }
+    entity_y - SWIMMING_EYE_HEIGHT + eh
+}
+
+/// Builds a `FreecamPosition` matching a player's eye position and look angles.
+@budget(max_heap_allocs: 0)
+pub fn position_from_player(x: f64, y: f64, z: f64, eye_height: f64, yaw: f32, pitch: f32) -> FreecamPosition {
+    FreecamPosition {
+        x,
+        y: swimming_y_for_eye(y, eye_height),
+        z,
+        yaw: if std.f32.is_finite(yaw) { yaw } else { 0.0f32 },
+        pitch: clamp_pitch(pitch),
+    }
+}
+
+/// Returns the `0.6 x 0.6 x 0.6` `Pose.SWIMMING` bounding box centered horizontally at `p`.
+@budget(max_heap_allocs: 0)
+pub fn camera_aabb(x: f64, y: f64, z: f64) -> Aabb {
+    let hw: f64 = SWIMMING_BB_WIDTH * 0.5f64
+    Aabb {
+        min_x: x - hw, min_y: y, min_z: z - hw,
+        max_x: x + hw, max_y: y + SWIMMING_BB_HEIGHT, max_z: z + hw,
+    }
+}
+
+/// Returns the chunk coordinate `(cx, cz)` containing `p` using exact floor division.
+@budget(max_heap_allocs: 0)
+pub fn chunk_pos_of(p: FreecamPosition) -> (i32, i32) {
+    (floor_coord_i32(p.x / 16.0f64), floor_coord_i32(p.z / 16.0f64))
+}
+
+/// Inverts `p`'s rotation (`yaw + 180`, `-pitch`), matching upstream `FreecamPosition.mirrorRotation`.
+@budget(max_heap_allocs: 0)
+pub fn mirror_rotation(p: FreecamPosition) -> FreecamPosition {
+    FreecamPosition { x: p.x, y: p.y, z: p.z, yaw: p.yaw + 180.0f32, pitch: clamp_pitch(-p.pitch) }
+}
+
+/// Moves `p` by `(fwd, up, right)` in the `Quaternionf.rotationYXZ(-yaw, pitch, 0)`
+/// basis used by upstream `FreecamPosition.move`.
+@budget(max_heap_allocs: 0)
+pub fn move_relative_pos(p: FreecamPosition, fwd: f64, up: f64, right: f64) -> FreecamPosition {
+    let ry: f64 = (-p.yaw.to_f64()) * DEG_TO_RAD
+    let rx: f64 = p.pitch.to_f64() * DEG_TO_RAD
+    let sy: f64 = std.f64.sin(ry)
+    let cy: f64 = std.f64.cos(ry)
+    let sx: f64 = std.f64.sin(rx)
+    let cx: f64 = std.f64.cos(rx)
+    // R = Ry(-yaw) * Rx(pitch):
+    //   col 0 (right/diagonal):   ( cy,       0,   -sy)
+    //   col 1 (up/vertical):      ( sy * sx,  cx,   cy * sx)
+    //   col 2 (fwd/horizontal):   ( sy * cx, -sx,   cy * cx)
+    let hx: f64 = sy * cx
+    let hy: f64 = -sx
+    let hz: f64 = cy * cx
+    let vx: f64 = sy * sx
+    let vy: f64 = cx
+    let vz: f64 = cy * sx
+    let dx: f64 = cy
+    let dz: f64 = -sy
+    FreecamPosition {
+        x: p.x + hx * fwd + vx * up + dx * right,
+        y: p.y + hy * fwd + vy * up,
+        z: p.z + hz * fwd + vz * up + dz * right,
+        yaw: p.yaw,
+        pitch: p.pitch,
+    }
+}
+
+/// Moves `p` forward (or backward when negative) along its 3D look direction.
+@budget(max_heap_allocs: 0)
+pub fn move_forward_pos(p: FreecamPosition, distance: f64) -> FreecamPosition {
+    move_relative_pos(p, distance, 0.0f64, 0.0f64)
+}
+
+/// Per-tick physical movement input sampled for the free camera.
+/// `sneak` must come from the physical key (`Input.action_raw_down`), never toggle-sneak.
+@derive(Copy, Eq)
+pub struct CameraInput {
+    /// Forward key held (`ACTION_FORWARD`).
+    pub forward: bool
+    /// Backward key held (`ACTION_BACK`).
+    pub backward: bool
+    /// Left strafe key held (`ACTION_LEFT`).
+    pub left: bool
+    /// Right strafe key held (`ACTION_RIGHT`).
+    pub right: bool
+    /// Jump / ascend key held (`ACTION_JUMP`).
+    pub jump: bool
+    /// Physical sneak / descend key held (`ACTION_SNEAK`).
+    pub sneak: bool
+    /// Sprint key held (`ACTION_SPRINT`).
+    pub sprint: bool
+}
+
+/// Returns an all-released `CameraInput`.
+@budget(max_heap_allocs: 0)
+pub fn camera_input_empty() -> CameraInput {
+    CameraInput {
+        forward: false, backward: false, left: false, right: false,
+        jump: false, sneak: false, sprint: false,
+    }
+}
+
+/// Mutable state of the detached free camera (no fake JVM entity required).
+@derive(Copy, Eq)
+pub struct FreeCameraState {
+    /// Current tick position and rotation (`Pose.SWIMMING` feet coords).
+    pub pos: FreecamPosition
+    /// Previous tick X (for sub-tick render interpolation).
+    pub prev_x: f64
+    /// Previous tick Y (for sub-tick render interpolation).
+    pub prev_y: f64
+    /// Previous tick Z (for sub-tick render interpolation).
+    pub prev_z: f64
+    /// Velocity X in blocks/tick.
+    pub vx: f64
+    /// Velocity Y in blocks/tick.
+    pub vy: f64
+    /// Velocity Z in blocks/tick.
+    pub vz: f64
+    /// Current sprinting latch (matches `FreeCamera.applyInputHelper`).
+    pub sprinting: bool
+    /// Smoothed pitch bob for first-person hand rendering when `showHand` is enabled.
+    pub x_bob: f32
+    /// Smoothed yaw bob for first-person hand rendering when `showHand` is enabled.
+    pub y_bob: f32
+    /// Previous-tick `x_bob`.
+    pub x_bob_o: f32
+    /// Previous-tick `y_bob`.
+    pub y_bob_o: f32
+}
+
+/// Creates a zeroed `FreeCameraState`.
+@budget(max_heap_allocs: 0)
+pub fn FreeCameraState.new() -> FreeCameraState {
+    FreeCameraState {
+        pos: freecam_pos_zero(),
+        prev_x: 0.0f64, prev_y: 0.0f64, prev_z: 0.0f64,
+        vx: 0.0f64, vy: 0.0f64, vz: 0.0f64,
+        sprinting: false,
+        x_bob: 0.0f32, y_bob: 0.0f32, x_bob_o: 0.0f32, y_bob_o: 0.0f32,
+    }
+}
+
+/// Snaps `cam` to `p`, clearing velocity and syncing `prev_*` and `*bob_o` so
+/// entering Freecam or switching tripods never causes a 1-frame lerp jump.
+@budget(max_heap_allocs: 0)
+pub fn FreeCameraState.apply_position(mut cam: FreeCameraState, p: FreecamPosition) {
+    if !freecam_pos_is_finite(p) {
+        return
+    }
+    let cp: f32 = clamp_pitch(p.pitch)
+    cam.pos = FreecamPosition { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: cp }
+    cam.prev_x = p.x
+    cam.prev_y = p.y
+    cam.prev_z = p.z
+    cam.vx = 0.0f64
+    cam.vy = 0.0f64
+    cam.vz = 0.0f64
+    cam.x_bob = cp
+    cam.y_bob = p.yaw
+    cam.x_bob_o = cp
+    cam.y_bob_o = p.yaw
+}
+
+/// Applies a raw vanilla `Entity.turn(yaw_delta, pitch_delta)` input (`* 0.15` deg).
+@budget(max_heap_allocs: 0)
+pub fn FreeCameraState.apply_entity_turn(mut cam: FreeCameraState, yaw_delta: f64, pitch_delta: f64) {
+    if !std.f64.is_finite(yaw_delta) || !std.f64.is_finite(pitch_delta) {
+        return
+    }
+    cam.apply_turn_deg((yaw_delta * ENTITY_TURN_SCALE).to_f32(), (pitch_delta * ENTITY_TURN_SCALE).to_f32())
+}
+
+/// Applies a degree-space `(delta_yaw, delta_pitch)` rotation, clamping pitch to `[-90, 90]`.
+@budget(max_heap_allocs: 0)
+pub fn FreeCameraState.apply_turn_deg(mut cam: FreeCameraState, delta_yaw: f32, delta_pitch: f32) {
+    if !std.f32.is_finite(delta_yaw) || !std.f32.is_finite(delta_pitch) {
+        return
+    }
+    cam.pos.yaw = cam.pos.yaw + delta_yaw
+    cam.pos.pitch = clamp_pitch(cam.pos.pitch + delta_pitch)
+}
+
+/// Computes the exact `FlightMode.Default` velocity `(vx, vy, vz)` (upstream `Motion.doMotion`).
+@budget(max_heap_allocs: 0)
+pub fn compute_default_velocity(
+    yaw_deg: f32,
+    inp: CameraInput,
+    sprinting: bool,
+    h_speed: f64,
+    v_speed: f64,
+) -> (f64, f64, f64) {
+    let hs: f64 = sanitize_speed(h_speed) * (if sprinting { DEFAULT_SPRINT_MULT } else { 1.0f64 })
+    let vs: f64 = sanitize_speed(v_speed)
+    // Vanilla `Vec3.directionFromRotation(0, yaw)` = `(-sin(yaw), 0, cos(yaw))`.
+    let yr: f64 = yaw_deg.to_f64() * DEG_TO_RAD
+    let sr: f64 = (yaw_deg.to_f64() + 90.0f64) * DEG_TO_RAD
+    let fx: f64 = -std.f64.sin(yr)
+    let fz: f64 = std.f64.cos(yr)
+    let sx: f64 = -std.f64.sin(sr)
+    let sz: f64 = std.f64.cos(sr)
+
+    let vx: f64 = 0.0f64
+    let vy: f64 = 0.0f64
+    let vz: f64 = 0.0f64
+    let straight: bool = false
+    if inp.forward {
+        vx += fx * hs; vz += fz * hs; straight = true
+    }
+    if inp.backward {
+        vx -= fx * hs; vz -= fz * hs; straight = true
+    }
+    let strafing: bool = false
+    if inp.right {
+        vx += sx * hs; vz += sz * hs; strafing = true
+    }
+    if inp.left {
+        vx -= sx * hs; vz -= sz * hs; strafing = true
+    }
+    if straight && strafing {
+        vx = vx * DIAGONAL_MULTIPLIER
+        vz = vz * DIAGONAL_MULTIPLIER
+    }
+    if inp.jump { vy += vs }
+    if inp.sneak { vy -= vs }
+    (vx, vy, vz)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prepare_tick_velocity(
+    mut cam: FreeCameraState,
+    inp: CameraInput,
+    mode: FlightMode,
+    h_speed: f64,
+    v_speed: f64,
+) -> f64 {
+    cam.prev_x = cam.pos.x
+    cam.prev_y = cam.pos.y
+    cam.prev_z = cam.pos.z
+
+    let hs: f64 = sanitize_speed(h_speed)
+    let vs: f64 = sanitize_speed(v_speed)
+
+    // In upstream `FreeCamera.tick()`, `doMotion()` runs before `super.tick()` -> `applyInput()`.
+    match mode {
+        .Default => {
+            let (nvx, nvy, nvz): (f64, f64, f64) = compute_default_velocity(cam.pos.yaw, inp, cam.sprinting, hs, vs)
+            cam.vx = nvx
+            cam.vy = nvy
+            cam.vz = nvz
+        },
+        .Creative => {
+            let fly_v: f64 = vs / 10.0f64
+            if inp.sneak != inp.jump {
+                let dir: f64 = if inp.jump { 1.0f64 } else { -1.0f64 }
+                cam.vy = cam.vy + dir * fly_v * 3.0f64
+            }
+            if std.f64.abs(cam.vx) < VELOCITY_STOP_EPS { cam.vx = 0.0f64 }
+            if std.f64.abs(cam.vy) < VELOCITY_STOP_EPS { cam.vy = 0.0f64 }
+            if std.f64.abs(cam.vz) < VELOCITY_STOP_EPS { cam.vz = 0.0f64 }
+        },
+    }
+
+    // `applyInputHelper`: sprint latch and first-person hand bob.
+    cam.sprinting = (inp.sprint && inp.forward) || (inp.forward && cam.sprinting)
+    cam.y_bob_o = cam.y_bob
+    cam.x_bob_o = cam.x_bob
+    cam.x_bob = cam.x_bob + (cam.pos.pitch - cam.x_bob) * 0.5f32
+    cam.y_bob = cam.y_bob + (cam.pos.yaw - cam.y_bob) * 0.5f32
+
+    let pre_travel_vy: f64 = cam.vy
+    if mode == .Creative {
+        // `KeyboardInput` normalized move vector scaled by `0.98f`, then `Entity.getInputVector`.
+        let xxa: f64 = (if inp.left { 1.0f64 } else { 0.0f64 }) - (if inp.right { 1.0f64 } else { 0.0f64 })
+        let zza: f64 = (if inp.forward { 1.0f64 } else { 0.0f64 }) - (if inp.backward { 1.0f64 } else { 0.0f64 })
+        let len_sq: f64 = xxa * xxa + zza * zza
+        if len_sq > 1.0e-7f64 {
+            let inv_len: f64 = 1.0f64 / std.f64.sqrt(len_sq)
+            let mx: f64 = xxa * inv_len * INPUT_VECTOR_SCALE
+            let mz: f64 = zza * inv_len * INPUT_VECTOR_SCALE
+            let accel: f64 = (hs / 10.0f64) * (if cam.sprinting { CREATIVE_SPRINT_MULT } else { 1.0f64 })
+            let mlen_sq: f64 = mx * mx + mz * mz
+            let scale: f64 = if mlen_sq > 1.0f64 { accel / std.f64.sqrt(mlen_sq) } else { accel }
+            let rx: f64 = mx * scale
+            let rz: f64 = mz * scale
+            let yr: f64 = cam.pos.yaw.to_f64() * DEG_TO_RAD
+            let sy: f64 = std.f64.sin(yr)
+            let cy: f64 = std.f64.cos(yr)
+            cam.vx = cam.vx + (rx * cy - rz * sy)
+            cam.vz = cam.vz + (rz * cy + rx * sy)
+        }
+    }
+    pre_travel_vy
+}
+
+@budget(max_heap_allocs: 0)
+priv fn finish_tick_move(mut cam: FreeCameraState, mode: FlightMode, mr: MoveResult, pre_travel_vy: f64) {
+    cam.pos.x = cam.pos.x + mr.dx
+    cam.pos.y = cam.pos.y + mr.dy
+    cam.pos.z = cam.pos.z + mr.dz
+    if mr.hit_x { cam.vx = 0.0f64 }
+    if mr.hit_z { cam.vz = 0.0f64 }
+    match mode {
+        .Default => {
+            if mr.hit_y { cam.vy = 0.0f64 }
+        },
+        .Creative => {
+            cam.vx = cam.vx * CREATIVE_AIR_DRAG_XZ
+            cam.vz = cam.vz * CREATIVE_AIR_DRAG_XZ
+            // Matches `Player.travel`: `setDeltaMovement(delta.with(Y, preY * 0.6))`, zeroed on Y hit.
+            cam.vy = if mr.hit_y { 0.0f64 } else { pre_travel_vy * CREATIVE_FLY_DRAG_Y }
+        },
+    }
+}
+
+/// Steps `cam` by one 20 Hz client tick against an explicit slice of solid `boxes`
+/// (zero heap allocations; used for deterministic unit and property tests).
+@budget(max_heap_allocs: 0)
+pub fn step_camera_pure(
+    mut cam: FreeCameraState,
+    inp: CameraInput,
+    mode: FlightMode,
+    h_speed: f64,
+    v_speed: f64,
+    ignore_all: bool,
+    boxes: [Aabb],
+) -> MoveResult {
+    let pre_vy: f64 = prepare_tick_velocity(mut cam, inp, mode, h_speed, v_speed)
+    let mr: MoveResult = if ignore_all || boxes.is_empty() {
+        MoveResult { dx: cam.vx, dy: cam.vy, dz: cam.vz, hit_x: false, hit_y: false, hit_z: false }
+    } else {
+        collide_aabb_against_boxes(camera_aabb(cam.pos.x, cam.pos.y, cam.pos.z), cam.vx, cam.vy, cam.vz, boxes)
+    }
+    finish_tick_move(mut cam, mode, mr, pre_vy)
+    mr
+}
+
+/// Steps `cam` by one 20 Hz client tick against live `WorldRead` block collision shapes.
+pub fn step_camera_world(
+    mut cam: FreeCameraState,
+    dim: i32,
+    inp: CameraInput,
+    mode: FlightMode,
+    h_speed: f64,
+    v_speed: f64,
+    filter: CollisionFilter,
+    mut cache: BlockIgnoreCache,
+) -> MoveResult needs { marrow.WorldRead } {
+    let pre_vy: f64 = prepare_tick_velocity(mut cam, inp, mode, h_speed, v_speed)
+    let mr: MoveResult = move_aabb_in_world(
+        dim,
+        camera_aabb(cam.pos.x, cam.pos.y, cam.pos.z),
+        cam.vx, cam.vy, cam.vz,
+        filter,
+        mut cache,
+    )
+    finish_tick_move(mut cam, mode, mr, pre_vy)
+    mr
+}
+
+@budget(max_heap_allocs: 0)
+priv fn move_forward_until_pure(mut cam: FreeCameraState, start: FreecamPosition, dist: f64, check: bool, boxes: [Aabb]) -> bool {
+    if !check {
+        cam.apply_position(move_forward_pos(start, dist))
+        return true
+    }
+    let neg: bool = dist < 0.0f64
+    let max_d: f64 = if neg { -dist } else { dist }
+    let step: f64 = if neg { -PERSPECTIVE_STEP } else { PERSPECTIVE_STEP }
+    let cur: FreecamPosition = start
+    cam.apply_position(start)
+    let d: f64 = 0.0f64
+    while d + 1.0e-9f64 < max_d {
+        let old: FreecamPosition = cam.pos
+        cur = move_forward_pos(cur, step)
+        let shrunk: Aabb = aabb_deflate(camera_aabb(cur.x, cur.y, cur.z), COLLISION_EPS)
+        if aabb_intersects_any(shrunk, boxes) {
+            cam.apply_position(old)
+            return d > 0.0f64
+        }
+        cam.apply_position(cur)
+        d += PERSPECTIVE_STEP
+    }
+    true
+}
+
+/// Applies `perspective` to `cam` against an explicit slice of solid `boxes`.
+@budget(max_heap_allocs: 0)
+pub fn apply_perspective_pure(mut cam: FreeCameraState, perspective: Perspective, check_collision: bool, boxes: [Aabb]) {
+    let p: FreecamPosition = cam.pos
+    match perspective {
+        .Inside => {},
+        .FirstPerson => {
+            let _ok: bool = move_forward_until_pure(mut cam, p, PERSPECTIVE_FIRST_PERSON_DIST, check_collision, boxes)
+        },
+        .ThirdPerson => {
+            let _ok: bool = move_forward_until_pure(mut cam, p, PERSPECTIVE_THIRD_PERSON_DIST, check_collision, boxes)
+        },
+        .ThirdPersonMirror => {
+            let mp: FreecamPosition = mirror_rotation(p)
+            let _ok: bool = move_forward_until_pure(mut cam, mp, PERSPECTIVE_THIRD_PERSON_DIST, check_collision, boxes)
+        },
+    }
+}
+
+priv fn move_forward_until_world(
+    mut cam: FreeCameraState,
+    dim: i32,
+    start: FreecamPosition,
+    dist: f64,
+    check: bool,
+    filter: CollisionFilter,
+    mut cache: BlockIgnoreCache,
+) -> bool needs { marrow.WorldRead } {
+    if !check {
+        cam.apply_position(move_forward_pos(start, dist))
+        return true
+    }
+    let neg: bool = dist < 0.0f64
+    let max_d: f64 = if neg { -dist } else { dist }
+    let step: f64 = if neg { -PERSPECTIVE_STEP } else { PERSPECTIVE_STEP }
+    let cur: FreecamPosition = start
+    cam.apply_position(start)
+    let d: f64 = 0.0f64
+    while d + 1.0e-9f64 < max_d {
+        let old: FreecamPosition = cam.pos
+        cur = move_forward_pos(cur, step)
+        // `respect_ignore_all = false` so `alwaysCheck = true` checks solid blocks even when `ignoreAll = true`.
+        if !is_aabb_clear_in_world(dim, camera_aabb(cur.x, cur.y, cur.z), filter, mut cache, false) {
+            cam.apply_position(old)
+            return d > 0.0f64
+        }
+        cam.apply_position(cur)
+        d += PERSPECTIVE_STEP
+    }
+    true
+}
+
+/// Applies `perspective` to `cam` against live `WorldRead` block collision shapes.
+pub fn apply_perspective_world(
+    mut cam: FreeCameraState,
+    dim: i32,
+    perspective: Perspective,
+    check_collision: bool,
+    filter: CollisionFilter,
+    mut cache: BlockIgnoreCache,
+) needs { marrow.WorldRead } {
+    let p: FreecamPosition = cam.pos
+    match perspective {
+        .Inside => {},
+        .FirstPerson => {
+            let _ok: bool = move_forward_until_world(mut cam, dim, p, PERSPECTIVE_FIRST_PERSON_DIST, check_collision, filter, mut cache)
+        },
+        .ThirdPerson => {
+            let _ok: bool = move_forward_until_world(mut cam, dim, p, PERSPECTIVE_THIRD_PERSON_DIST, check_collision, filter, mut cache)
+        },
+        .ThirdPersonMirror => {
+            let mp: FreecamPosition = mirror_rotation(p)
+            let _ok: bool = move_forward_until_world(mut cam, dim, mp, PERSPECTIVE_THIRD_PERSON_DIST, check_collision, filter, mut cache)
+        },
+    }
+}
+
+/// Returns the sub-tick interpolated eye-space `(x, y, z, yaw, pitch)` for `Gpu.set_camera`.
+/// Rotation is un-interpolated, matching upstream `FreeCamera.getViewXRot/getViewYRot`.
+@budget(max_heap_allocs: 0)
+pub fn interpolated_eye_pose(cam: FreeCameraState, partial_tick: f32) -> (f64, f64, f64, f32, f32) {
+    let pt: f64 = if !std.f32.is_finite(partial_tick) {
+        1.0f64
+    } else if partial_tick < 0.0f32 {
+        0.0f64
+    } else if partial_tick > 1.0f32 {
+        1.0f64
+    } else {
+        partial_tick.to_f64()
+    }
+    let x: f64 = cam.prev_x + (cam.pos.x - cam.prev_x) * pt
+    let y: f64 = cam.prev_y + (cam.pos.y - cam.prev_y) * pt + SWIMMING_EYE_HEIGHT
+    let z: f64 = cam.prev_z + (cam.pos.z - cam.prev_z) * pt
+    (x, y, z, cam.pos.yaw, cam.pos.pitch)
+}
+
+/// Returns the sub-tick interpolated `(x_bob, y_bob)` for first-person hand rendering.
+@budget(max_heap_allocs: 0)
+pub fn interpolated_hand_bob(cam: FreeCameraState, partial_tick: f32) -> (f32, f32) {
+    let pt: f32 = if !std.f32.is_finite(partial_tick) { 1.0f32 } else { math.clamp_f32(partial_tick, 0.0f32, 1.0f32) }
+    (cam.x_bob_o + (cam.x_bob - cam.x_bob_o) * pt, cam.y_bob_o + (cam.y_bob - cam.y_bob_o) * pt)
+}

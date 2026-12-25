@@ -1,0 +1,519 @@
+namespace freecam
+
+// Core Freecam state machine matching upstream `Freecam.java` (`v1.6.1`),
+// `LivingEntityMixin.onSetHealth`, `ClientPacketListenerMixin.onPlayerRespawn`,
+// and `MinecraftMixin.onDisconnect`.
+//
+// Produces a complete, immutable `HostCameraIntent` on every tick/frame. Fields
+// supported on `snap-58fc9a0b` (`active`/pose via `Gpu.set_camera`, `hand_hidden`,
+// `block_outline_hidden`) are emitted live in `lib.blood`; the remaining fields
+// are fully computed and unit-tested here, ready to plug straight into
+// `GAP-FC-01..05` once Marrow core merges them.
+
+/// Actionbar notification emitted by `FreecamController` transitions.
+@derive(Copy, Eq)
+pub enum NoticeKind {
+    /// `freecam.msg.enabled`.
+    Enabled
+    /// `freecam.msg.disabled`.
+    Disabled
+    /// `freecam.msg.tripod.open` with slot `1..=9`.
+    TripodOpen(u8)
+    /// `freecam.msg.tripod.close` with slot `1..=9`.
+    TripodClose(u8)
+    /// `freecam.msg.tripod.reset` with slot `1..=9`.
+    TripodReset(u8)
+    /// `freecam.msg.restricted.server` (formatted with current server IP).
+    RestrictedServer
+}
+
+/// Snapshot of the local player at the moment a Freecam transition runs.
+@derive(Copy, Eq)
+pub struct PlayerSnapshot {
+    /// Player feet X.
+    pub x: f64
+    /// Player feet Y.
+    pub y: f64
+    /// Player feet Z.
+    pub z: f64
+    /// Player eye height for the current pose (`1.62` standing, `1.27` crouching, `0.4` swimming).
+    pub eye_height: f64
+    /// Player yaw in degrees.
+    pub yaw: f32
+    /// Player pitch in degrees.
+    pub pitch: f32
+    /// `true` when the player is currently sneaking (preserved in `dummyPlayerInput`).
+    pub sneaking: bool
+    /// Active `marrow.CAMERA_TYPE_*` perspective (`0` FP, `1` TP back, `2` TP front).
+    pub camera_type: u8
+    /// Active dimension numeric ID.
+    pub dim: i32
+    /// Active dimension-type key for `TripodRegistry`.
+    pub dim_key: u64
+}
+
+/// Complete desired client host state derived from `FreecamController` and `Config`.
+@derive(Copy, Eq)
+pub struct HostCameraIntent {
+    /// `true` when either standard Freecam or a tripod camera is active.
+    pub active: bool
+    /// Hide first-person hand and held items (live via `Gpu.set_hand_hidden`).
+    pub hand_hidden: bool
+    /// Suppress vanilla block selection outline (live via `Gpu.set_block_outline_hidden`).
+    pub block_outline_hidden: bool
+    /// Render the local player body at its real position (`GAP-FC-02`).
+    pub show_player: bool
+    /// Apply team-colored glowing outline to the local player (`GAP-FC-02`).
+    pub outline_player: bool
+    /// Rotate/bob/shade the first-person hand from the detached camera (`GAP-FC-02`).
+    pub hand_follow_camera: bool
+    /// Override `LightmapRenderState.brightness` to `16.0` (`GAP-FC-03`).
+    pub full_bright: bool
+    /// Force `Camera.getFogType()` to `FogType.NONE` (`GAP-FC-03`).
+    pub hide_submersion_fog: bool
+    /// Suppress `LevelExtractor.getViewBlockingState` in-wall overlay (`GAP-FC-03`).
+    pub hide_in_block_overlay: bool
+    /// Suppress `Hud.extractTextureOverlay` equipped-item overlays (`GAP-FC-03`).
+    pub hide_texture_overlay: bool
+    /// Force and lock `Options.cameraType = FIRST_PERSON`, restoring `remembered_f5` on exit (`GAP-FC-01`).
+    pub lock_first_person: bool
+    /// Disable `Minecraft.smartCull` while active (`GAP-FC-01`).
+    pub disable_smart_cull: bool
+    /// Redirect player movement input to a dummy `ClientInput` (`GAP-FC-04`).
+    pub capture_movement: bool
+    /// Preserve the player's `shift` state captured when entering camera control (`GAP-FC-04`).
+    pub keep_sneak: bool
+    /// Freeze `Options.keyShift` logical toggle-sneak state while controlling camera (`GAP-FC-04`).
+    pub freeze_sneak_toggle: bool
+    /// Redirect `MouseHandler.turnPlayer` to the detached camera (`GAP-FC-04`).
+    pub capture_look: bool
+    /// Freeze local player client-side motion (`utility.freezePlayer`, `GAP-FC-04`).
+    pub freeze_player: bool
+    /// Block `startAttack`, `continueAttack`, `pickBlockOrEntity`, `useItemOn`, and `interact` (`GAP-FC-05`).
+    pub block_interact: bool
+    /// Prevent interacting with or attacking `mc.player` (`GAP-FC-05`).
+    pub block_self_target: bool
+    /// Raycast `Minecraft.pick` from the detached camera rather than `mc.player` (`GAP-FC-05`).
+    pub pick_from_camera: bool
+}
+
+/// Returns an all-false neutral `HostCameraIntent`.
+@budget(max_heap_allocs: 0)
+pub fn host_intent_inactive() -> HostCameraIntent {
+    HostCameraIntent {
+        active: false,
+        hand_hidden: false,
+        block_outline_hidden: false,
+        show_player: false,
+        outline_player: false,
+        hand_follow_camera: false,
+        full_bright: false,
+        hide_submersion_fog: false,
+        hide_in_block_overlay: false,
+        hide_texture_overlay: false,
+        lock_first_person: false,
+        disable_smart_cull: false,
+        capture_movement: false,
+        keep_sneak: false,
+        freeze_sneak_toggle: false,
+        capture_look: false,
+        freeze_player: false,
+        block_interact: false,
+        block_self_target: false,
+        pick_from_camera: false,
+    }
+}
+
+/// Session-only Freecam controller state (never persisted to disk).
+pub struct FreecamController {
+    /// `true` while standard Freecam is enabled.
+    pub freecam_enabled: bool
+    /// `true` while a tripod camera (`#1..#9`) is enabled.
+    pub tripod_enabled: bool
+    /// `true` while input control is temporarily returned to the player body.
+    pub player_control_enabled: bool
+    /// `true` when the next `pre_tick` should disable Freecam (for example after damage).
+    pub disable_next_tick: bool
+    /// `true` while the local player glowing outline is enabled for this session.
+    pub outline_enabled: bool
+    /// Active tripod slot (`1..=9`), or `TRIPOD_NONE`.
+    pub active_tripod: u8
+    /// `CameraType` remembered when entering Freecam (`255` = none).
+    pub remembered_f5: u8
+    /// Player sneak state captured when switching control from player to camera.
+    pub saved_player_sneak: bool
+    /// Active free camera physics state.
+    pub camera: FreeCameraState
+    /// Per-dimension-type saved tripod positions.
+    pub tripods: TripodRegistry
+    /// Combo-key state machine for `key.freecam.toggle` (`F4`).
+    pub toggle_combo: ComboKeyState
+    /// `true` once `last_health` has been observed in the current world.
+    pub has_last_health: bool
+    /// Last observed `PlayerVitals.health` (for `disableOnDamage`).
+    pub last_health: f32
+    /// Last observed `PLAYER_FLAG_DEAD` bit (for same-dimension death respawn detection).
+    pub was_dead: bool
+    /// Queued actionbar notices produced since the last drain.
+    pub notices: Vec<NoticeKind>
+}
+
+/// Sentinel indicating no remembered `CameraType`.
+pub const REMEMBERED_F5_NONE: u8 = 255u8
+
+/// Creates a fresh, disabled `FreecamController`.
+pub fn FreecamController.new() -> FreecamController {
+    FreecamController {
+        freecam_enabled: false,
+        tripod_enabled: false,
+        player_control_enabled: false,
+        disable_next_tick: false,
+        outline_enabled: false,
+        active_tripod: TRIPOD_NONE,
+        remembered_f5: REMEMBERED_F5_NONE,
+        saved_player_sneak: false,
+        camera: FreeCameraState.new(),
+        tripods: TripodRegistry.new(),
+        toggle_combo: ComboKeyState.new(MAX_COMBO_HOLD_TICKS),
+        has_last_health: false,
+        last_health: 0.0f32,
+        was_dead: false,
+        notices: Vec.new<NoticeKind>(),
+    }
+}
+
+/// Returns `true` when either standard Freecam or a tripod camera is active.
+@budget(max_heap_allocs: 0)
+pub fn FreecamController.is_enabled(c: FreecamController) -> bool {
+    c.freecam_enabled || c.tripod_enabled
+}
+
+/// Returns `true` when Freecam is active and currently owns movement/look input.
+@budget(max_heap_allocs: 0)
+pub fn FreecamController.controls_camera(c: FreecamController) -> bool {
+    c.is_enabled() && !c.player_control_enabled
+}
+
+/// Schedules Freecam to disable on the next `pre_tick`.
+@budget(max_heap_allocs: 0)
+pub fn FreecamController.request_disable_next_tick(mut c: FreecamController) {
+    c.disable_next_tick = true
+}
+
+/// Computes the complete `HostCameraIntent` for the current controller state and `cfg`.
+@budget(max_heap_allocs: 0)
+pub fn compute_host_intent(c: FreecamController, cfg: Config) -> HostCameraIntent {
+    if !c.is_enabled() {
+        return host_intent_inactive()
+    }
+    let cam_ctrl: bool = !c.player_control_enabled
+    let prevent_interact: bool = cam_ctrl && should_prevent_interactions(cfg)
+    let pick_player: bool = c.player_control_enabled || allow_interactions_from_player(cfg)
+    HostCameraIntent {
+        active: true,
+        hand_hidden: !cfg.show_hand,
+        block_outline_hidden: prevent_interact,
+        show_player: cfg.show_player,
+        outline_player: c.outline_enabled,
+        hand_follow_camera: cfg.show_hand,
+        full_bright: cfg.full_bright,
+        hide_submersion_fog: !cfg.show_submersion,
+        hide_in_block_overlay: true,
+        hide_texture_overlay: true,
+        lock_first_person: true,
+        disable_smart_cull: true,
+        capture_movement: cam_ctrl,
+        keep_sneak: c.saved_player_sneak,
+        freeze_sneak_toggle: cam_ctrl,
+        capture_look: cam_ctrl,
+        freeze_player: cam_ctrl && cfg.freeze_player,
+        block_interact: prevent_interact,
+        block_self_target: true,
+        pick_from_camera: !pick_player,
+    }
+}
+
+priv fn push_notice(mut c: FreecamController, n: NoticeKind) {
+    if c.notices.len() < 16u64 {
+        c.notices.push(n)
+    }
+}
+
+priv fn ctrl_on_enable(mut c: FreecamController, cfg: Config, snap: PlayerSnapshot) {
+    c.outline_enabled = cfg.outline_player
+    if c.remembered_f5 == REMEMBERED_F5_NONE {
+        c.remembered_f5 = snap.camera_type
+    }
+    c.saved_player_sneak = snap.sneaking
+    c.player_control_enabled = false
+}
+
+priv fn ctrl_on_disable(mut c: FreecamController) {
+    c.player_control_enabled = false
+    c.outline_enabled = false
+    c.saved_player_sneak = false
+    c.camera = FreeCameraState.new()
+}
+
+priv fn ctrl_on_fully_disabled(mut c: FreecamController) {
+    c.remembered_f5 = REMEMBERED_F5_NONE
+}
+
+/// Disables whichever mode (tripod or standard Freecam) is currently active,
+/// even if the current server is restricted (never traps the player in Freecam).
+pub fn ctrl_force_disable(mut c: FreecamController, cfg: Config, dim_key: u64, notify: bool) {
+    if c.tripod_enabled {
+        let slot: u8 = c.active_tripod
+        if tripod_slot_valid(slot) {
+            c.tripods.put(dim_key, slot, c.camera.pos)
+        }
+        ctrl_on_disable(mut c)
+        c.tripod_enabled = false
+        c.active_tripod = TRIPOD_NONE
+        if notify && cfg.notify_tripod && tripod_slot_valid(slot) {
+            push_notice(mut c, .TripodClose(slot))
+        }
+        ctrl_on_fully_disabled(mut c)
+    } else if c.freecam_enabled {
+        ctrl_on_disable(mut c)
+        c.freecam_enabled = false
+        if notify && cfg.notify_freecam {
+            push_notice(mut c, .Disabled)
+        }
+        ctrl_on_fully_disabled(mut c)
+    }
+    c.disable_next_tick = false
+}
+
+/// Toggles standard Freecam (or closes the active tripod camera) using an explicit
+/// `initial_pos` already offset by `apply_perspective_*`.
+pub fn ctrl_toggle_with_pos(
+    mut c: FreecamController,
+    cfg: Config,
+    snap: PlayerSnapshot,
+    server_ip: str,
+    initial_pos: FreecamPosition,
+) -> bool {
+    // Always allow disabling, even when the server is newly restricted.
+    if c.is_enabled() {
+        ctrl_force_disable(mut c, cfg, snap.dim_key, true)
+        return true
+    }
+    if is_restricted_on_server(cfg, server_ip) {
+        if cfg.notify_freecam {
+            push_notice(mut c, .RestrictedServer)
+        }
+        return false
+    }
+    ctrl_on_enable(mut c, cfg, snap)
+    c.camera = FreeCameraState.new()
+    c.camera.apply_position(initial_pos)
+    c.freecam_enabled = true
+    if cfg.notify_freecam {
+        push_notice(mut c, .Enabled)
+    }
+    true
+}
+
+/// Toggles, switches to, or closes tripod `slot` (`1..=9`).
+/// `saved_chunk_loaded` indicates whether the saved slot's chunk is loaded (`false` if empty or unloaded).
+/// `player_initial_pos` is the player's position with `Initial Perspective` already applied.
+pub fn ctrl_toggle_tripod_with_pos(
+    mut c: FreecamController,
+    cfg: Config,
+    snap: PlayerSnapshot,
+    server_ip: str,
+    slot: u8,
+    saved_chunk_loaded: bool,
+    player_initial_pos: FreecamPosition,
+) -> bool {
+    if !tripod_slot_valid(slot) {
+        return false
+    }
+    // Closing the currently active tripod is always allowed (even if restricted).
+    if c.tripod_enabled && c.active_tripod == slot {
+        ctrl_force_disable(mut c, cfg, snap.dim_key, true)
+        return true
+    }
+    if is_restricted_on_server(cfg, server_ip) {
+        if cfg.notify_tripod {
+            push_notice(mut c, .RestrictedServer)
+        }
+        return false
+    }
+    if c.tripod_enabled {
+        // Save and close the previous tripod while keeping `remembered_f5`.
+        let prev: u8 = c.active_tripod
+        if tripod_slot_valid(prev) {
+            c.tripods.put(snap.dim_key, prev, c.camera.pos)
+        }
+        ctrl_on_disable(mut c)
+        if cfg.notify_tripod && tripod_slot_valid(prev) {
+            push_notice(mut c, .TripodClose(prev))
+        }
+        c.active_tripod = TRIPOD_NONE
+    } else if c.freecam_enabled {
+        ctrl_on_disable(mut c)
+        c.freecam_enabled = false
+        if cfg.notify_freecam {
+            push_notice(mut c, .Disabled)
+        }
+    }
+
+    ctrl_on_enable(mut c, cfg, snap)
+    let saved: Option<FreecamPosition> = c.tripods.get(snap.dim_key, slot)
+    let target: FreecamPosition = if saved is .Some(sp) {
+        if saved_chunk_loaded {
+            sp
+        } else {
+            c.tripods.clear_slot(snap.dim_key, slot)
+            if cfg.notify_tripod {
+                push_notice(mut c, .TripodReset(slot))
+            }
+            player_initial_pos
+        }
+    } else {
+        // Matches upstream `onEnableTripod`: empty slot starts at player position (without extra reset spam).
+        player_initial_pos
+    }
+    c.camera = FreeCameraState.new()
+    c.camera.apply_position(target)
+    c.active_tripod = slot
+    c.tripod_enabled = true
+    if cfg.notify_tripod {
+        push_notice(mut c, .TripodOpen(slot))
+    }
+    true
+}
+
+/// Resets tripod `slot` (`1..=9`). If `slot` is currently active, moves the camera
+/// to `player_initial_pos`; otherwise clears its stored position in `dim_key`.
+pub fn ctrl_reset_tripod_with_pos(
+    mut c: FreecamController,
+    cfg: Config,
+    dim_key: u64,
+    slot: u8,
+    player_initial_pos: FreecamPosition,
+) -> bool {
+    if !tripod_slot_valid(slot) {
+        return false
+    }
+    if c.tripod_enabled && c.active_tripod == slot {
+        c.camera.apply_position(player_initial_pos)
+    } else {
+        c.tripods.clear_slot(dim_key, slot)
+    }
+    if cfg.notify_tripod {
+        push_notice(mut c, .TripodReset(slot))
+    }
+    true
+}
+
+/// Switches input control between the free camera and the player body while active
+/// (upstream `Freecam.switchControls`).
+@budget(max_heap_allocs: 0)
+pub fn ctrl_switch_controls(mut c: FreecamController, player_sneaking: bool) {
+    if !c.is_enabled() {
+        return
+    }
+    if c.player_control_enabled {
+        // Returning control from player to camera: snapshot current sneak state.
+        c.saved_player_sneak = player_sneaking
+    }
+    c.player_control_enabled = !c.player_control_enabled
+}
+
+/// Toggles the local player's glowing outline while Freecam is active
+/// (upstream `Freecam.toggleOutline`).
+@budget(max_heap_allocs: 0)
+pub fn ctrl_toggle_outline(mut c: FreecamController) {
+    if !c.is_enabled() {
+        return
+    }
+    c.outline_enabled = !c.outline_enabled
+}
+
+/// Observes `PlayerVitals` health, game mode, and death flag to drive
+/// `disableOnDamage` (upstream `LivingEntityMixin.onSetHealth`) and
+/// same-dimension death-respawn disable (`ClientPacketListenerMixin.onPlayerRespawn`).
+@budget(max_heap_allocs: 0)
+pub fn ctrl_observe_vitals(mut c: FreecamController, cfg: Config, health: f32, game_mode: u8, is_dead: bool) {
+    if std.f32.is_finite(health) {
+        if c.has_last_health && c.is_enabled() && cfg.disable_on_damage {
+            if game_mode != marrow.GAME_MODE_CREATIVE && health < c.last_health {
+                c.disable_next_tick = true
+            }
+        }
+        c.last_health = health
+        c.has_last_health = true
+    }
+    if c.was_dead && !is_dead && c.is_enabled() {
+        c.disable_next_tick = true
+    }
+    c.was_dead = is_dead
+}
+
+/// Runs upstream `Freecam.preTick`: disables if `disable_next_tick` was set or
+/// if the current remote server is restricted.
+pub fn ctrl_pre_tick(mut c: FreecamController, cfg: Config, dim_key: u64, server_ip: str) {
+    let restricted: bool = is_restricted_on_server(cfg, server_ip)
+    if (c.disable_next_tick || restricted) && c.is_enabled() {
+        ctrl_force_disable(mut c, cfg, dim_key, true)
+        if restricted && cfg.notify_freecam {
+            push_notice(mut c, .RestrictedServer)
+        }
+    }
+    c.disable_next_tick = false
+}
+
+/// Handles dimension change or respawn (disables active Freecam, keeps per-dimension tripods).
+pub fn ctrl_on_respawn(mut c: FreecamController, cfg: Config, prev_dim_key: u64) {
+    if c.is_enabled() {
+        ctrl_force_disable(mut c, cfg, prev_dim_key, true)
+    }
+    c.toggle_combo.reset()
+    c.has_last_health = false
+    c.was_dead = false
+}
+
+/// Handles disconnect or world swap (disables active Freecam and clears all tripods).
+pub fn ctrl_on_disconnect(mut c: FreecamController, cfg: Config, prev_dim_key: u64) {
+    if c.is_enabled() {
+        ctrl_force_disable(mut c, cfg, prev_dim_key, false)
+    }
+    c.tripods.clear()
+    c.toggle_combo.reset()
+    c.has_last_health = false
+    c.last_health = 0.0f32
+    c.was_dead = false
+    c.notices.clear()
+}
+
+/// Computes the player's initial `FreecamPosition` with `cfg.perspective` applied against live `WorldRead`.
+pub fn compute_player_initial_pos_world(
+    cfg: Config,
+    snap: PlayerSnapshot,
+    filter: CollisionFilter,
+    mut cache: BlockIgnoreCache,
+) -> FreecamPosition needs { marrow.WorldRead } {
+    let tmp: FreeCameraState = FreeCameraState.new()
+    tmp.apply_position(position_from_player(snap.x, snap.y, snap.z, snap.eye_height, snap.yaw, snap.pitch))
+    apply_perspective_world(
+        mut tmp,
+        snap.dim,
+        cfg.perspective,
+        should_check_initial_collision(cfg),
+        filter,
+        mut cache,
+    )
+    tmp.pos
+}
+
+/// Computes the player's initial `FreecamPosition` with `cfg.perspective` applied against `boxes`.
+@budget(max_heap_allocs: 0)
+pub fn compute_player_initial_pos_pure(cfg: Config, snap: PlayerSnapshot, boxes: [Aabb]) -> FreecamPosition {
+    let tmp: FreeCameraState = FreeCameraState.new()
+    tmp.apply_position(position_from_player(snap.x, snap.y, snap.z, snap.eye_height, snap.yaw, snap.pitch))
+    apply_perspective_pure(mut tmp, cfg.perspective, should_check_initial_collision(cfg), boxes)
+    tmp.pos
+}

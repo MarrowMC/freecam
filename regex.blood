@@ -1,0 +1,900 @@
+namespace freecam
+
+// Bounded, linear-time, ReDoS-safe Thompson NFA regular expression engine for
+// `collision.whitelist.patterns` (matching upstream Java `Pattern.compile` +
+// unanchored `Matcher::find` against full `namespace:path` block IDs).
+//
+// Supported syntax:
+//   - Literals and `.` (any byte except `\n` and `\r`)
+//   - Anchors `^` (start of string) and `$` (end of string)
+//   - Character classes `[abc]`, `[a-z0-9_]`, negated `[^...]`, escapes inside `[...]`
+//   - Shorthand escapes `\d`, `\D`, `\w`, `\W`, `\s`, `\S`, `\n`, `\r`, `\t`, and `\<punct>`
+//   - Grouping `(...)`, non-capturing `(?:...)`, and case-insensitive `(?i)` / `(?i:...)`
+//   - Alternation `a|b`
+//   - Quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` (optional lazy `?` suffix)
+//
+// Matching runs in O(text.len() * states) with zero heap allocations using
+// 256-bit state sets on the stack.
+
+/// Maximum pattern length in UTF-8 bytes accepted by `regex_compile`.
+pub const MAX_REGEX_PATTERN_BYTES: u64 = 256u64
+/// Maximum NFA states produced by a single compiled pattern.
+pub const MAX_NFA_STATES: u64 = 256u64
+/// Maximum character-class bitmaps stored in a single compiled pattern.
+pub const MAX_REGEX_CLASSES: u64 = 32u64
+/// Maximum bounded quantifier count `{n,m}` accepted before rejecting as too large.
+pub const MAX_REGEX_REPEAT: u32 = 32u32
+/// Maximum parenthesis nesting depth.
+pub const MAX_REGEX_DEPTH: u32 = 16u32
+
+priv const NFA_NONE: u16 = 0xFFFFu16
+priv const NFA_MATCH: u8 = 0u8
+priv const NFA_BYTE: u8 = 1u8
+priv const NFA_ANY: u8 = 2u8
+priv const NFA_CLASS: u8 = 3u8
+priv const NFA_SPLIT: u8 = 4u8
+priv const NFA_JMP: u8 = 5u8
+priv const NFA_BOL: u8 = 6u8
+priv const NFA_EOL: u8 = 7u8
+
+/// Single Thompson NFA instruction.
+@derive(Copy, Eq)
+pub struct NfaInst {
+    /// Opcode (`NFA_*`).
+    pub op: u8
+    /// Literal byte (`NFA_BYTE`) or class index (`NFA_CLASS`).
+    pub arg: u8
+    /// `1` when `NFA_BYTE` matches ASCII case-insensitively.
+    pub icase: u8
+    /// Primary outgoing state index (`NFA_NONE` when unset).
+    pub out1: u16
+    /// Secondary outgoing state index for `NFA_SPLIT` (`NFA_NONE` otherwise).
+    pub out2: u16
+}
+
+/// 256-bit byte-membership bitmap for a compiled character class.
+@derive(Copy, Eq)
+pub struct ByteClass {
+    /// Four 64-bit words covering byte values `0..=255`.
+    pub bits: [u64; 4]
+}
+
+/// Compiled, immutable, bounded Thompson NFA regular expression.
+pub struct CompiledRegex {
+    /// Original pattern string.
+    pub pattern: str
+    /// Entry state index.
+    pub start: u16
+    /// Accepting state index.
+    pub accept: u16
+    /// NFA instruction table (`len <= MAX_NFA_STATES`).
+    pub insts: Vec<NfaInst>
+    /// Character-class bitmap table (`len <= MAX_REGEX_CLASSES`).
+    pub classes: Vec<ByteClass>
+}
+
+/// Error returned when `regex_compile` rejects a malformed or oversized pattern.
+@derive(Copy, Eq)
+pub enum RegexError {
+    /// Pattern exceeded `MAX_REGEX_PATTERN_BYTES`.
+    TooLong
+    /// Compiled NFA exceeded `MAX_NFA_STATES` or `MAX_REGEX_CLASSES`.
+    TooComplex
+    /// Unmatched `(` or `)`.
+    UnmatchedParen
+    /// Unclosed or invalid `[...]` character class.
+    InvalidClass
+    /// Trailing backslash or unsupported escape.
+    InvalidEscape
+    /// Dangling, repeated, or malformed quantifier (for example `*`, `{3,1}`).
+    InvalidQuantifier
+    /// Unsupported `(?...)` group modifier (for example lookahead).
+    UnsupportedGroup
+    /// Parenthesis nesting exceeded `MAX_REGEX_DEPTH`.
+    TooDeep
+}
+
+/// Returns a concise, human-readable message for a `RegexError`.
+@budget(max_heap_allocs: 0)
+pub fn regex_error_message(err: RegexError) -> str {
+    match err {
+        .TooLong => "pattern too long",
+        .TooComplex => "pattern too complex",
+        .UnmatchedParen => "unmatched parenthesis",
+        .InvalidClass => "invalid character class",
+        .InvalidEscape => "invalid escape sequence",
+        .InvalidQuantifier => "invalid quantifier",
+        .UnsupportedGroup => "unsupported group syntax",
+        .TooDeep => "nesting too deep",
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_fold(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn class_set(mut bc: ByteClass, b: u8, icase: bool) {
+    let w: u64 = (b >> 6u8).to_u64()
+    let bit: u64 = 1u64 << (b & 63u8).to_u64()
+    bc.bits[w] = bc.bits[w] | bit
+    if icase {
+        if b >= 'A' && b <= 'Z' {
+            let lo: u8 = b + 32u8
+            bc.bits[(lo >> 6u8).to_u64()] = bc.bits[(lo >> 6u8).to_u64()] | (1u64 << (lo & 63u8).to_u64())
+        } else if b >= 'a' && b <= 'z' {
+            let hi: u8 = b - 32u8
+            bc.bits[(hi >> 6u8).to_u64()] = bc.bits[(hi >> 6u8).to_u64()] | (1u64 << (hi & 63u8).to_u64())
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn class_set_range(mut bc: ByteClass, lo: u8, hi: u8, icase: bool) {
+    let c: u32 = lo.to_u32()
+    let end: u32 = hi.to_u32()
+    while c <= end {
+        class_set(mut bc, c.to_u8(), icase)
+        c += 1u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn class_has(bc: ByteClass, b: u8) -> bool {
+    let w: u64 = (b >> 6u8).to_u64()
+    let bit: u64 = 1u64 << (b & 63u8).to_u64()
+    (bc.bits[w] & bit) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn class_add_shorthand(mut bc: ByteClass, ch: u8) -> bool {
+    if ch == 'd' {
+        class_set_range(mut bc, '0', '9', false)
+        return true
+    }
+    if ch == 'D' {
+        let c: u32 = 0u32
+        while c < 256u32 {
+            let b: u8 = c.to_u8()
+            if b < '0' || b > '9' { class_set(mut bc, b, false) }
+            c += 1u32
+        }
+        return true
+    }
+    if ch == 'w' {
+        class_set_range(mut bc, 'a', 'z', false)
+        class_set_range(mut bc, 'A', 'Z', false)
+        class_set_range(mut bc, '0', '9', false)
+        class_set(mut bc, '_', false)
+        return true
+    }
+    if ch == 'W' {
+        let c: u32 = 0u32
+        while c < 256u32 {
+            let b: u8 = c.to_u8()
+            let is_w: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+            if !is_w { class_set(mut bc, b, false) }
+            c += 1u32
+        }
+        return true
+    }
+    if ch == 's' {
+        class_set(mut bc, ' ', false)
+        class_set(mut bc, '\t', false)
+        class_set(mut bc, '\n', false)
+        class_set(mut bc, '\r', false)
+        class_set(mut bc, 11u8, false)
+        class_set(mut bc, 12u8, false)
+        return true
+    }
+    if ch == 'S' {
+        let c: u32 = 0u32
+        while c < 256u32 {
+            let b: u8 = c.to_u8()
+            let is_s: bool = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+            if !is_s { class_set(mut bc, b, false) }
+            c += 1u32
+        }
+        return true
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_escape_byte(ch: u8) -> Option<u8> {
+    if ch == 'n' { return .Some('\n') }
+    if ch == 'r' { return .Some('\r') }
+    if ch == 't' { return .Some('\t') }
+    // Allow escaping any non-alphanumeric ASCII punctuation (including regex metacharacters).
+    let is_alpha: bool = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+    if !is_alpha && ch < 128u8 {
+        return .Some(ch)
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Frag {
+    priv start: u16
+    priv end: u16
+}
+
+priv struct RegexBuilder {
+    priv src: str
+    priv pos: u64
+    priv end_pos: u64
+    priv icase: bool
+    priv depth: u32
+    priv insts: Vec<NfaInst>
+    priv classes: Vec<ByteClass>
+}
+
+priv fn rb_emit(mut rb: RegexBuilder, op: u8, arg: u8, icase: u8, out1: u16, out2: u16) -> Result<u16, RegexError> {
+    if rb.insts.len() >= MAX_NFA_STATES {
+        return .Err(.TooComplex)
+    }
+    let id: u16 = rb.insts.len().to_u16()
+    rb.insts.push(NfaInst { op, arg, icase, out1, out2 })
+    .Ok(id)
+}
+
+priv fn rb_emit_empty(mut rb: RegexBuilder) -> Result<Frag, RegexError> {
+    let .Ok(s) = rb_emit(mut rb, NFA_JMP, 0u8, 0u8, NFA_NONE, NFA_NONE) else {
+        return .Err(.TooComplex)
+    }
+    .Ok(Frag { start: s, end: s })
+}
+
+priv fn rb_add_class(mut rb: RegexBuilder, bc: ByteClass) -> Result<u8, RegexError> {
+    if rb.classes.len() >= MAX_REGEX_CLASSES {
+        return .Err(.TooComplex)
+    }
+    let idx: u8 = rb.classes.len().to_u8()
+    rb.classes.push(bc)
+    .Ok(idx)
+}
+
+priv fn rb_patch_end(mut rb: RegexBuilder, end_state: u16, target: u16) {
+    let idx: u64 = end_state.to_u64()
+    if idx < rb.insts.len() {
+        rb.insts[idx].out1 = target
+    }
+}
+
+priv fn rb_concat(mut rb: RegexBuilder, a: Frag, b: Frag) -> Frag {
+    rb_patch_end(mut rb, a.end, b.start)
+    Frag { start: a.start, end: b.end }
+}
+
+priv fn rb_make_opt(mut rb: RegexBuilder, a: Frag) -> Result<Frag, RegexError> {
+    let .Ok(join) = rb_emit(mut rb, NFA_JMP, 0u8, 0u8, NFA_NONE, NFA_NONE) else {
+        return .Err(.TooComplex)
+    }
+    let .Ok(sp) = rb_emit(mut rb, NFA_SPLIT, 0u8, 0u8, a.start, join) else {
+        return .Err(.TooComplex)
+    }
+    rb_patch_end(mut rb, a.end, join)
+    .Ok(Frag { start: sp, end: join })
+}
+
+priv fn rb_make_star(mut rb: RegexBuilder, a: Frag) -> Result<Frag, RegexError> {
+    let .Ok(join) = rb_emit(mut rb, NFA_JMP, 0u8, 0u8, NFA_NONE, NFA_NONE) else {
+        return .Err(.TooComplex)
+    }
+    let .Ok(sp) = rb_emit(mut rb, NFA_SPLIT, 0u8, 0u8, a.start, join) else {
+        return .Err(.TooComplex)
+    }
+    rb_patch_end(mut rb, a.end, sp)
+    .Ok(Frag { start: sp, end: join })
+}
+
+priv fn rb_make_plus(mut rb: RegexBuilder, a: Frag) -> Result<Frag, RegexError> {
+    let .Ok(join) = rb_emit(mut rb, NFA_JMP, 0u8, 0u8, NFA_NONE, NFA_NONE) else {
+        return .Err(.TooComplex)
+    }
+    let .Ok(sp) = rb_emit(mut rb, NFA_SPLIT, 0u8, 0u8, a.start, join) else {
+        return .Err(.TooComplex)
+    }
+    rb_patch_end(mut rb, a.end, sp)
+    .Ok(Frag { start: a.start, end: join })
+}
+
+priv fn rb_parse_class(mut rb: RegexBuilder) -> Result<Frag, RegexError> {
+    // Caller consumed '['.
+    if rb.pos >= rb.end_pos {
+        return .Err(.InvalidClass)
+    }
+    let negated: bool = false
+    if rb.src.byte(rb.pos) == '^' {
+        negated = true
+        rb.pos += 1u64
+    }
+    if rb.pos >= rb.end_pos {
+        return .Err(.InvalidClass)
+    }
+    let bc: ByteClass = ByteClass { bits: [0u64; 4] }
+    let first: bool = true
+    let closed: bool = false
+    while rb.pos < rb.end_pos {
+        let ch: u8 = rb.src.byte(rb.pos)
+        if ch == ']' && !first {
+            rb.pos += 1u64
+            closed = true
+            break
+        }
+        first = false
+        let lo_opt: Option<u8> = .None
+        if ch == '\\' {
+            rb.pos += 1u64
+            if rb.pos >= rb.end_pos {
+                return .Err(.InvalidEscape)
+            }
+            let esc: u8 = rb.src.byte(rb.pos)
+            rb.pos += 1u64
+            if class_add_shorthand(mut bc, esc) {
+                lo_opt = .None
+            } else if decode_escape_byte(esc) is .Some(b) {
+                lo_opt = .Some(b)
+            } else {
+                return .Err(.InvalidEscape)
+            }
+        } else {
+            rb.pos += 1u64
+            lo_opt = .Some(ch)
+        }
+        if lo_opt is .Some(lo) {
+            // Check for `lo-hi` range (where `-` is not immediately followed by `]`).
+            if rb.pos + 1u64 < rb.end_pos && rb.src.byte(rb.pos) == '-' && rb.src.byte(rb.pos + 1u64) != ']' {
+                rb.pos += 1u64
+                let rch: u8 = rb.src.byte(rb.pos)
+                let hi: u8 = 0u8
+                if rch == '\\' {
+                    rb.pos += 1u64
+                    if rb.pos >= rb.end_pos {
+                        return .Err(.InvalidEscape)
+                    }
+                    let esc2: u8 = rb.src.byte(rb.pos)
+                    rb.pos += 1u64
+                    let .Some(b2) = decode_escape_byte(esc2) else {
+                        return .Err(.InvalidClass)
+                    }
+                    hi = b2
+                } else {
+                    rb.pos += 1u64
+                    hi = rch
+                }
+                if lo > hi {
+                    return .Err(.InvalidClass)
+                }
+                class_set_range(mut bc, lo, hi, rb.icase)
+            } else {
+                class_set(mut bc, lo, rb.icase)
+            }
+        }
+    }
+    if !closed {
+        return .Err(.InvalidClass)
+    }
+    if negated {
+        bc.bits[0u64] = ~bc.bits[0u64]
+        bc.bits[1u64] = ~bc.bits[1u64]
+        bc.bits[2u64] = ~bc.bits[2u64]
+        bc.bits[3u64] = ~bc.bits[3u64]
+    }
+    let .Ok(cidx) = rb_add_class(mut rb, bc) else {
+        return .Err(.TooComplex)
+    }
+    let .Ok(s) = rb_emit(mut rb, NFA_CLASS, cidx, 0u8, NFA_NONE, NFA_NONE) else {
+        return .Err(.TooComplex)
+    }
+    .Ok(Frag { start: s, end: s })
+}
+
+priv fn rb_parse_atom(mut rb: RegexBuilder) -> Result<Frag, RegexError> {
+    if rb.pos >= rb.end_pos {
+        return .Err(.InvalidQuantifier)
+    }
+    let ch: u8 = rb.src.byte(rb.pos)
+    if ch == '(' {
+        if rb.depth >= MAX_REGEX_DEPTH {
+            return .Err(.TooDeep)
+        }
+        rb.pos += 1u64
+        let saved_icase: bool = rb.icase
+        let is_inline_flag: bool = false
+        if rb.pos < rb.end_pos && rb.src.byte(rb.pos) == '?' {
+            rb.pos += 1u64
+            if rb.pos >= rb.end_pos {
+                return .Err(.UnsupportedGroup)
+            }
+            let q: u8 = rb.src.byte(rb.pos)
+            if q == ':' {
+                rb.pos += 1u64
+            } else if q == 'i' {
+                rb.pos += 1u64
+                if rb.pos >= rb.end_pos {
+                    return .Err(.UnsupportedGroup)
+                }
+                let next_q: u8 = rb.src.byte(rb.pos)
+                if next_q == ')' {
+                    rb.pos += 1u64
+                    rb.icase = true
+                    is_inline_flag = true
+                } else if next_q == ':' {
+                    rb.pos += 1u64
+                    rb.icase = true
+                } else {
+                    return .Err(.UnsupportedGroup)
+                }
+            } else {
+                return .Err(.UnsupportedGroup)
+            }
+        }
+        if is_inline_flag {
+            return rb_emit_empty(mut rb)
+        }
+        rb.depth += 1u32
+        let inner_res: Result<Frag, RegexError> = rb_parse_alt(mut rb)
+        rb.depth -= 1u32
+        rb.icase = saved_icase
+        let inner: Frag = match inner_res {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e),
+        }
+        if rb.pos >= rb.end_pos || rb.src.byte(rb.pos) != ')' {
+            return .Err(.UnmatchedParen)
+        }
+        rb.pos += 1u64
+        return .Ok(inner)
+    }
+    if ch == '[' {
+        rb.pos += 1u64
+        return rb_parse_class(mut rb)
+    }
+    if ch == '.' {
+        rb.pos += 1u64
+        let .Ok(s) = rb_emit(mut rb, NFA_ANY, 0u8, 0u8, NFA_NONE, NFA_NONE) else {
+            return .Err(.TooComplex)
+        }
+        return .Ok(Frag { start: s, end: s })
+    }
+    if ch == '^' {
+        rb.pos += 1u64
+        let .Ok(s) = rb_emit(mut rb, NFA_BOL, 0u8, 0u8, NFA_NONE, NFA_NONE) else {
+            return .Err(.TooComplex)
+        }
+        return .Ok(Frag { start: s, end: s })
+    }
+    if ch == '$' {
+        rb.pos += 1u64
+        let .Ok(s) = rb_emit(mut rb, NFA_EOL, 0u8, 0u8, NFA_NONE, NFA_NONE) else {
+            return .Err(.TooComplex)
+        }
+        return .Ok(Frag { start: s, end: s })
+    }
+    if ch == '\\' {
+        rb.pos += 1u64
+        if rb.pos >= rb.end_pos {
+            return .Err(.InvalidEscape)
+        }
+        let esc: u8 = rb.src.byte(rb.pos)
+        rb.pos += 1u64
+        let bc: ByteClass = ByteClass { bits: [0u64; 4] }
+        if class_add_shorthand(mut bc, esc) {
+            let .Ok(cidx) = rb_add_class(mut rb, bc) else {
+                return .Err(.TooComplex)
+            }
+            let .Ok(s) = rb_emit(mut rb, NFA_CLASS, cidx, 0u8, NFA_NONE, NFA_NONE) else {
+                return .Err(.TooComplex)
+            }
+            return .Ok(Frag { start: s, end: s })
+        }
+        let .Some(b) = decode_escape_byte(esc) else {
+            return .Err(.InvalidEscape)
+        }
+        let ic: u8 = if rb.icase { 1u8 } else { 0u8 }
+        let .Ok(s) = rb_emit(mut rb, NFA_BYTE, if rb.icase { ascii_fold(b) } else { b }, ic, NFA_NONE, NFA_NONE) else {
+            return .Err(.TooComplex)
+        }
+        return .Ok(Frag { start: s, end: s })
+    }
+    if ch == '*' || ch == '+' || ch == '?' || ch == '{' {
+        return .Err(.InvalidQuantifier)
+    }
+    if ch == ')' {
+        return .Err(.UnmatchedParen)
+    }
+    rb.pos += 1u64
+    let ic: u8 = if rb.icase { 1u8 } else { 0u8 }
+    let .Ok(s) = rb_emit(mut rb, NFA_BYTE, if rb.icase { ascii_fold(ch) } else { ch }, ic, NFA_NONE, NFA_NONE) else {
+        return .Err(.TooComplex)
+    }
+    .Ok(Frag { start: s, end: s })
+}
+
+priv fn rb_parse_uint(mut rb: RegexBuilder) -> Option<u32> {
+    let start: u64 = rb.pos
+    let val: u32 = 0u32
+    while rb.pos < rb.end_pos {
+        let c: u8 = rb.src.byte(rb.pos)
+        if c < '0' || c > '9' {
+            break
+        }
+        val = val * 10u32 + (c - '0').to_u32()
+        if val > 10_000u32 {
+            return .None
+        }
+        rb.pos += 1u64
+    }
+    if rb.pos == start { .None } else { .Some(val) }
+}
+
+priv fn rb_reparse_atom(mut rb: RegexBuilder, span_start: u64, span_end: u64, saved_icase: bool) -> Result<Frag, RegexError> {
+    let cur_pos: u64 = rb.pos
+    let cur_end: u64 = rb.end_pos
+    let cur_ic: bool = rb.icase
+    rb.pos = span_start
+    rb.end_pos = span_end
+    rb.icase = saved_icase
+    let res: Result<Frag, RegexError> = rb_parse_atom(mut rb)
+    rb.pos = cur_pos
+    rb.end_pos = cur_end
+    rb.icase = cur_ic
+    res
+}
+
+priv fn rb_parse_piece(mut rb: RegexBuilder) -> Result<Frag, RegexError> {
+    let atom_start: u64 = rb.pos
+    let atom_icase: bool = rb.icase
+    let first_ch: u8 = rb.src.byte(rb.pos)
+    let is_anchor: bool = first_ch == '^' || first_ch == '$'
+    let atom: Frag = match rb_parse_atom(mut rb) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    let atom_end: u64 = rb.pos
+    if rb.pos >= rb.end_pos {
+        return .Ok(atom)
+    }
+    let q: u8 = rb.src.byte(rb.pos)
+    if q != '*' && q != '+' && q != '?' && q != '{' {
+        return .Ok(atom)
+    }
+    if is_anchor {
+        return .Err(.InvalidQuantifier)
+    }
+    let out: Frag = atom
+    if q == '*' {
+        rb.pos += 1u64
+        out = match rb_make_star(mut rb, atom) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    } else if q == '+' {
+        rb.pos += 1u64
+        out = match rb_make_plus(mut rb, atom) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    } else if q == '?' {
+        rb.pos += 1u64
+        out = match rb_make_opt(mut rb, atom) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    } else {
+        // `{n}`, `{n,}`, or `{n,m}`
+        rb.pos += 1u64
+        let .Some(min_n) = rb_parse_uint(mut rb) else {
+            return .Err(.InvalidQuantifier)
+        }
+        let has_comma: bool = false
+        let max_opt: Option<u32> = .Some(min_n)
+        if rb.pos < rb.end_pos && rb.src.byte(rb.pos) == ',' {
+            has_comma = true
+            rb.pos += 1u64
+            if rb.pos < rb.end_pos && rb.src.byte(rb.pos) == '}' {
+                max_opt = .None
+            } else {
+                let .Some(mx) = rb_parse_uint(mut rb) else {
+                    return .Err(.InvalidQuantifier)
+                }
+                if mx < min_n {
+                    return .Err(.InvalidQuantifier)
+                }
+                max_opt = .Some(mx)
+            }
+        }
+        if rb.pos >= rb.end_pos || rb.src.byte(rb.pos) != '}' {
+            return .Err(.InvalidQuantifier)
+        }
+        rb.pos += 1u64
+        if min_n > MAX_REGEX_REPEAT {
+            return .Err(.TooComplex)
+        }
+        if max_opt is .Some(mx) {
+            if mx > MAX_REGEX_REPEAT {
+                return .Err(.TooComplex)
+            }
+        }
+        let _hc: bool = has_comma
+        // Build `min_n` mandatory copies, then optional/star tail.
+        let acc: Frag = if min_n == 0u32 {
+            match rb_emit_empty(mut rb) { .Ok(f) => f, .Err(e) => return .Err(e) }
+        } else {
+            let cur: Frag = atom
+            let i: u32 = 1u32
+            while i < min_n {
+                let cp: Frag = match rb_reparse_atom(mut rb, atom_start, atom_end, atom_icase) {
+                    .Ok(f) => f,
+                    .Err(e) => return .Err(e),
+                }
+                cur = rb_concat(mut rb, cur, cp)
+                i += 1u32
+            }
+            cur
+        }
+        match max_opt {
+            .None => {
+                let tail_atom: Frag = if min_n == 0u32 {
+                    atom
+                } else {
+                    match rb_reparse_atom(mut rb, atom_start, atom_end, atom_icase) {
+                        .Ok(f) => f,
+                        .Err(e) => return .Err(e),
+                    }
+                }
+                let st: Frag = match rb_make_star(mut rb, tail_atom) {
+                    .Ok(f) => f,
+                    .Err(e) => return .Err(e),
+                }
+                out = rb_concat(mut rb, acc, st)
+            },
+            .Some(mx) => {
+                let cur: Frag = acc
+                let extra: u32 = mx - min_n
+                let j: u32 = 0u32
+                while j < extra {
+                    let cp: Frag = if min_n == 0u32 && j == 0u32 {
+                        atom
+                    } else {
+                        match rb_reparse_atom(mut rb, atom_start, atom_end, atom_icase) {
+                            .Ok(f) => f,
+                            .Err(e) => return .Err(e),
+                        }
+                    }
+                    let opt_f: Frag = match rb_make_opt(mut rb, cp) {
+                        .Ok(f) => f,
+                        .Err(e) => return .Err(e),
+                    }
+                    cur = rb_concat(mut rb, cur, opt_f)
+                    j += 1u32
+                }
+                out = cur
+            },
+        }
+    }
+    // Accept optional lazy `?` modifier (identical boolean match semantics for `find`).
+    if rb.pos < rb.end_pos && rb.src.byte(rb.pos) == '?' {
+        rb.pos += 1u64
+    }
+    // Reject stacked quantifiers like `a**` or `a++` (possessive/dangling).
+    if rb.pos < rb.end_pos {
+        let nxt: u8 = rb.src.byte(rb.pos)
+        if nxt == '*' || nxt == '+' || nxt == '?' || nxt == '{' {
+            return .Err(.InvalidQuantifier)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn rb_parse_seq(mut rb: RegexBuilder) -> Result<Frag, RegexError> {
+    let has_any: bool = false
+    let acc: Frag = Frag { start: 0u16, end: 0u16 }
+    while rb.pos < rb.end_pos {
+        let ch: u8 = rb.src.byte(rb.pos)
+        if ch == '|' || ch == ')' {
+            break
+        }
+        let piece: Frag = match rb_parse_piece(mut rb) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e),
+        }
+        if !has_any {
+            acc = piece
+            has_any = true
+        } else {
+            acc = rb_concat(mut rb, acc, piece)
+        }
+    }
+    if !has_any {
+        return rb_emit_empty(mut rb)
+    }
+    .Ok(acc)
+}
+
+priv fn rb_parse_alt(mut rb: RegexBuilder) -> Result<Frag, RegexError> {
+    let left: Frag = match rb_parse_seq(mut rb) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    while rb.pos < rb.end_pos && rb.src.byte(rb.pos) == '|' {
+        rb.pos += 1u64
+        let right: Frag = match rb_parse_seq(mut rb) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e),
+        }
+        let .Ok(join) = rb_emit(mut rb, NFA_JMP, 0u8, 0u8, NFA_NONE, NFA_NONE) else {
+            return .Err(.TooComplex)
+        }
+        let .Ok(sp) = rb_emit(mut rb, NFA_SPLIT, 0u8, 0u8, left.start, right.start) else {
+            return .Err(.TooComplex)
+        }
+        rb_patch_end(mut rb, left.end, join)
+        rb_patch_end(mut rb, right.end, join)
+        left = Frag { start: sp, end: join }
+    }
+    .Ok(left)
+}
+
+/// Compiles `pattern` into a bounded Thompson NFA `CompiledRegex`.
+pub fn regex_compile(pattern: str) -> Result<CompiledRegex, RegexError> {
+    if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+        return .Err(.TooLong)
+    }
+    let rb: RegexBuilder = RegexBuilder {
+        src: pattern.clone(),
+        pos: 0u64,
+        end_pos: pattern.len(),
+        icase: false,
+        depth: 0u32,
+        insts: Vec.new<NfaInst>(),
+        classes: Vec.new<ByteClass>(),
+    }
+    let root: Frag = match rb_parse_alt(mut rb) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    if rb.pos != rb.end_pos {
+        return .Err(.UnmatchedParen)
+    }
+    let .Ok(acc) = rb_emit(mut rb, NFA_MATCH, 0u8, 0u8, NFA_NONE, NFA_NONE) else {
+        return .Err(.TooComplex)
+    }
+    rb_patch_end(mut rb, root.end, acc)
+    let insts: Vec<NfaInst> = std.mem.take<Vec<NfaInst>>(mut rb.insts)
+    let classes: Vec<ByteClass> = std.mem.take<Vec<ByteClass>>(mut rb.classes)
+    .Ok(CompiledRegex {
+        pattern: pattern.clone(),
+        start: root.start,
+        accept: acc,
+        insts: move insts,
+        classes: move classes,
+    })
+}
+
+/// Validates `pattern` syntax and complexity limits, returning `.None` when valid.
+pub fn regex_validate(pattern: str) -> Option<RegexError> {
+    match regex_compile(pattern) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn set_has(bits: [u64; 4], s: u16) -> bool {
+    let w: u64 = (s >> 6u16).to_u64()
+    let b: u64 = 1u64 << (s & 63u16).to_u64()
+    (bits[w] & b) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn set_add(mut bits: [u64; 4], s: u16) -> bool {
+    let w: u64 = (s >> 6u16).to_u64()
+    let b: u64 = 1u64 << (s & 63u16).to_u64()
+    if (bits[w] & b) != 0u64 {
+        return false
+    }
+    bits[w] = bits[w] | b
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nfa_add_closure(
+    insts: [NfaInst],
+    mut bits: [u64; 4],
+    seed: u16,
+    at_start: bool,
+    at_end: bool,
+) {
+    let n: u64 = insts.len()
+    if seed == NFA_NONE || seed.to_u64() >= n {
+        return
+    }
+    if !set_add(mut bits, seed) {
+        return
+    }
+    let stack: [u16; 256] = [0u16; 256]
+    let sp: u64 = 1u64
+    stack[0u64] = seed
+    while sp > 0u64 {
+        sp -= 1u64
+        let id: u16 = stack[sp]
+        let ins: NfaInst = insts[id.to_u64()]
+        if ins.op == NFA_JMP {
+            if ins.out1 != NFA_NONE && ins.out1.to_u64() < n && set_add(mut bits, ins.out1) {
+                if sp < 256u64 { stack[sp] = ins.out1; sp += 1u64 }
+            }
+        } else if ins.op == NFA_SPLIT {
+            if ins.out1 != NFA_NONE && ins.out1.to_u64() < n && set_add(mut bits, ins.out1) {
+                if sp < 256u64 { stack[sp] = ins.out1; sp += 1u64 }
+            }
+            if ins.out2 != NFA_NONE && ins.out2.to_u64() < n && set_add(mut bits, ins.out2) {
+                if sp < 256u64 { stack[sp] = ins.out2; sp += 1u64 }
+            }
+        } else if ins.op == NFA_BOL && at_start {
+            if ins.out1 != NFA_NONE && ins.out1.to_u64() < n && set_add(mut bits, ins.out1) {
+                if sp < 256u64 { stack[sp] = ins.out1; sp += 1u64 }
+            }
+        } else if ins.op == NFA_EOL && at_end {
+            if ins.out1 != NFA_NONE && ins.out1.to_u64() < n && set_add(mut bits, ins.out1) {
+                if sp < 256u64 { stack[sp] = ins.out1; sp += 1u64 }
+            }
+        }
+    }
+}
+
+/// Returns `true` if `re` matches any substring of `text` (matching Java `Matcher::find`).
+/// Runs in linear time with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn regex_find(re: CompiledRegex, text: str) -> bool {
+    let insts: [NfaInst] = re.insts.view_of()
+    let classes: [ByteClass] = re.classes.view_of()
+    let n: u64 = insts.len()
+    if n == 0u64 || n > MAX_NFA_STATES {
+        return false
+    }
+    let tlen: u64 = text.len()
+    let cur: [u64; 4] = [0u64; 4]
+    let pos: u64 = 0u64
+    while pos <= tlen {
+        let at_start: bool = pos == 0u64
+        let at_end: bool = pos == tlen
+        nfa_add_closure(insts, mut cur, re.start, at_start, at_end)
+        if set_has(cur, re.accept) {
+            return true
+        }
+        if pos == tlen {
+            break
+        }
+        let ch: u8 = text.byte(pos)
+        let ch_fold: u8 = ascii_fold(ch)
+        let next_at_end: bool = pos + 1u64 == tlen
+        let next: [u64; 4] = [0u64; 4]
+        let w: u64 = 0u64
+        while w < 4u64 {
+            let word: u64 = cur[w]
+            if word != 0u64 {
+                let b: u64 = 0u64
+                while b < 64u64 {
+                    if (word & (1u64 << b)) != 0u64 {
+                        let sid: u64 = (w << 6u64) | b
+                        if sid < n {
+                            let ins: NfaInst = insts[sid]
+                            let matched: bool = if ins.op == NFA_BYTE {
+                                if ins.icase != 0u8 { ch_fold == ins.arg } else { ch == ins.arg }
+                            } else if ins.op == NFA_ANY {
+                                ch != '\n' && ch != '\r'
+                            } else if ins.op == NFA_CLASS {
+                                let ci: u64 = ins.arg.to_u64()
+                                ci < classes.len() && class_has(classes[ci], ch)
+                            } else {
+                                false
+                            }
+                            if matched {
+                                nfa_add_closure(insts, mut next, ins.out1, false, next_at_end)
+                            }
+                        }
+                    }
+                    b += 1u64
+                }
+            }
+            w += 1u64
+        }
+        cur = next
+        pos += 1u64
+    }
+    false
+}
